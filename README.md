@@ -1,124 +1,192 @@
 # rea-ctf
 
-A terminal-first reverse engineering toolchain and CLI wrapper built on top of [morluto/rea](https://github.com/morluto/rea).
+A terminal-first reverse engineering toolchain, CTF binary solver, and MCP server built on top of [morluto/rea](https://github.com/morluto/rea).
+
+Powered by **Ghidra**, **JADX**, **angr**, **Frida**, **YARA**, **pwntools**, and **Z3**.
 
 ---
 
 ## Overview
 
-Upstream REA is designed primarily as a Model Context Protocol (MCP) server for deep, multi-target application analysis (Electron, Android APK, .NET, native binaries). 
+`rea-ctf` bridges high-throughput static decompiler engines with automated constraint solvers and dynamic instrumentation. Designed for CTF competitions, malware analysis, and binary exploitation, it offers a dedicated 15-command CLI interface (`npm run ctf`) that handles binary triage, decompilation, anti-debug detection, symbolic execution, and automated constraint solving directly from your terminal.
 
-`rea-ctf` extends the engine with a dedicated CLI fast-path (`npm run ctf`) optimized for binary triage, CTF challenges, and headless reverse engineering. It provides direct command-line decompilation, instruction disassembly, string/xref search, and automated constraint solver scaffolding without requiring a GUI decompiler session.
+In addition to native ELF, PE, and Mach-O binaries, `rea-ctf` includes complete support for Android APKs, Electron applications, .NET CIL assemblies, and Web bundles.
 
-### Core Capabilities
+---
 
-- **Headless Decompilation & Disassembly:** Runs Ghidra analysis in headless mode and outputs normalized, human-readable C pseudocode or raw x86/x64 disassembly directly to stdout.
-- **Fast Binary Triage:** Extracts architecture, file format, section layout, entropy, and symbol tables from ELF, PE, and Mach-O targets.
-- **Solver Scaffolding:** Generates Python 3 constraint solver templates pre-configured with `pwntools` and `z3-solver`.
-- **Application Security Analysis:** Retains upstream REA capabilities for inspecting Electron ASTs, Android APK manifests/classes, .NET CIL metadata, and formatted JavaScript source maps.
-- **Cross-Platform Auto-Discovery:** Detects local Ghidra installations across Linux system paths (`/usr/share/ghidra`, `/opt/ghidra`) and Windows paths without requiring manual environment variables.
+## Core Capabilities
+
+- **Headless Decompilation & Disassembly:** Ghidra analysis executed in headless mode, emitting normalized C pseudocode or raw assembly instructions directly to stdout.
+- **Fast Binary Triage & Packing Detection:** Extracts architecture, sections, entrypoints, and Shannon entropy. Automatically identifies signatures for UPX, VMProtect, Themida, ASPack, Enigma, MPRESS, and PyInstaller.
+- **Automated SMT Solver Scaffolding:** Decompiles target validation functions, extracts algebraic equations (XOR chains, addition, multiplication, direct equality), and writes fully runnable Z3 Python scripts.
+- **Symbolic Execution:** Integrated `angr` wrapper to explore binary state space and solve for inputs reaching target winning branches.
+- **Anti-Debug & Trap Scanning:** Statically identifies anti-reversing mechanisms including `ptrace`, `IsDebuggerPresent`, `NtQueryInformationProcess`, timing probes (`rdtsc`, `QueryPerformanceCounter`), and interrupt traps (`int 3`, `int 2d`).
+- **Pre-Built Dynamic Instrumentation:** One-command Frida recipes for cleartext `strcmp`/`memcmp` leakage, anti-debug bypass, cryptographic key dumping, and heap allocation tracking.
+- **Cryptographic Constant Scanning:** Embedded YARA scanning for AES S-Boxes, DES S-Boxes, RC4 KSA, Base64 tables, MD5/SHA256 constants, and CTF flag formats.
+- **Autonomous Auto-Solve Pipeline:** 6-phase chain (Triage → Trap Scan → Crypto Scan → Target Function Selection → Ghidra Decompile → Z3 SMT Solve) that analyzes and solves binaries in seconds.
+- **Android APK Reverse Engineering:** Full JADX headless MCP bridge integration plus standalone JADX CLI/GUI execution for Dalvik bytecode, manifest decoding, and attack-surface mapping.
+- **Multi-Agent MCP Integration:** Registers 207 reverse engineering tools across Antigravity, Claude Code, Cursor, VS Code, Codex, and other AI assistants.
 
 ---
 
 ## Installation & Setup
 
 ### Prerequisites
+
 - **Node.js:** `^22.19.0 || ^24.11.0 || >=26.0.0`
-- **Java:** JDK 21+ (required for Ghidra analysis)
+- **Java:** JDK 21+ (required for Ghidra and JADX)
+- **Python:** 3.10+ with `angr`, `z3-solver`, `pwntools`, and `yara-python`
 
-### Linux (Kali / Debian / Ubuntu)
-```bash
-git clone https://github.com/tijulkabir/rea-ctf.git
-cd rea-ctf
-chmod +x bootstrap.sh && ./bootstrap.sh
-```
-*Note: On Kali Linux, system Ghidra (`/usr/share/ghidra`) is detected automatically. To download an official portable Ghidra release if missing, pass `--auto-download`.*
+### Quick Setup (Windows PowerShell)
 
-### Windows (PowerShell)
 ```powershell
-git clone https://github.com/tijulkabir/rea-ctf.git
-cd rea-ctf
 .\bootstrap.ps1
 ```
-*Note: If Java 21+ is missing, the bootstrap script can install Eclipse Temurin JDK 21 via `winget`. Pass `-AutoDownload` to fetch Ghidra automatically.*
+
+### Quick Setup (Linux: Kali / Debian / Ubuntu)
+
+```bash
+chmod +x bootstrap.sh && ./bootstrap.sh
+```
 
 ---
 
 ## Command Reference
 
-### CTF Mode (`scripts/ctf.mjs`)
-Commands run via `npm run ctf -- <command> [binary] [args]`:
+Run commands via `npm run ctf -- <command> [arguments]`:
 
-| Command | Arguments | Description |
-| :--- | :--- | :--- |
-| `inspect` | `<binary>` | Displays file format, architecture, sections, entropy, and entrypoint. |
-| `decompile` | `<binary> <symbol_or_address>` | Decompiles target function and prints clean C pseudocode to stdout. |
-| `disasm` | `<binary> <symbol_or_address>` | Dumps assembly instructions for the specified function or address range. |
-| `strings` | `<binary> [query]` | Searches defined strings and literals with optional regex/text filtering. |
-| `xrefs` | `<binary> <address>` | Resolves incoming and outgoing cross-references for a symbol or address. |
-| `template` | `<binary> [output.py]` | Generates a starter Python solver using `pwntools` and `z3-solver`. |
-| `doctor` | | Runs health diagnostics on Ghidra, Java, and engine configurations. |
+| Command      | Arguments                        | Category    | Description                                                                                    |
+| :----------- | :------------------------------- | :---------- | :--------------------------------------------------------------------------------------------- |
+| `inspect`    | `<binary>`                       | Triage      | File format, architecture, section layout, entropy, and entrypoint.                            |
+| `detect`     | `<binary>`                       | Triage      | Calculates Shannon entropy and detects packers (UPX, VMProtect, Themida, ASPack, PyInstaller). |
+| `decompile`  | `<binary> <symbol\|addr>`        | Static      | Decompiles target function via Ghidra and outputs normalized C pseudocode.                     |
+| `disasm`     | `<binary> <symbol\|addr>`        | Static      | Dumps raw disassembly instructions for the specified address or symbol.                        |
+| `strings`    | `<binary> [query]`               | Search      | Searches string literals, symbols, and imports with optional text filtering.                   |
+| `xrefs`      | `<binary> <symbol\|addr>`        | Static      | Resolves incoming and outgoing cross-references for a symbol or address.                       |
+| `callgraph`  | `<binary> [func] [mermaid\|dot]` | Visual      | Renders procedure call relationships in Mermaid markdown or Graphviz DOT.                      |
+| `traps`      | `<binary>`                       | Recon       | Scans for anti-debug APIs, timing checks, and hardware trap instructions.                      |
+| `scan`       | `<binary> [--rules <file>]`      | Recon       | YARA scan for crypto constants (AES S-Boxes, Base64, hashes, flag formats).                    |
+| `template`   | `<binary> [func] [out.py]`       | Solver      | Generates a Z3 solver script; auto-extracts constraints if a function is supplied.             |
+| `emulate`    | `<binary> [options]`             | Solver      | Symbolic execution via `angr` (`--find`, `--avoid`, `--length`, `--prefix`).                   |
+| `hook`       | `<binary> <recipe>`              | Dynamic     | Injects pre-built Frida hooks: `strcmp`, `ptrace`, `debugger`, `crypto`, `malloc`.             |
+| `diff`       | `<binaryA> <binaryB>`            | Comparison  | Compares two binaries and lists modified, newly added, or removed procedures.                  |
+| `auto-solve` | `<binary>`                       | Pipeline    | Autonomous 6-phase chain to triage, decompile, extract constraints, and solve.                 |
+| `doctor`     |                                  | Diagnostics | Verifies Ghidra, Java, JADX, native authority, and agent registrations.                        |
 
-#### Example Usage
+---
+
+## Detailed Usage & Examples
+
+### 1. Triage & Packing Detection
+
 ```bash
-# Triage unknown binary
+# General layout inspection
 npm run ctf -- inspect ./challenge.elf
 
-# Search for known flag markers
-npm run ctf -- strings ./challenge.elf "flag{"
+# Check if binary is packed or compressed
+npm run ctf -- detect ./challenge.exe
 
-# Decompile target validation function
-npm run ctf -- decompile ./challenge.elf main
-
-# Scaffold Z3 solver script
-npm run ctf -- template ./challenge.elf solve.py
+# Search for flag indicators
+npm run ctf -- strings ./challenge.elf "CTF{"
 ```
 
-### Application Security Mode (`scripts/rea.mjs`)
-For packaged applications and managed environments:
+### 2. Decompilation & Call Graphs
 
 ```bash
-# Electron / Node.js AST and IPC analysis
-node scripts/rea.mjs analyze-javascript-application ./extracted-app
+# Decompile the main validation function
+npm run ctf -- decompile ./challenge.elf validate_flag
 
-# Android APK manifest, permissions, and decompilation
+# Render a Mermaid call graph for documentation
+npm run ctf -- callgraph ./challenge.elf main mermaid
+```
+
+### 3. Anti-Analysis & Dynamic Hooks
+
+```bash
+# Detect evasion mechanisms before running the target
+npm run ctf -- traps ./challenge.elf
+
+# Run target with Frida hook to leak cleartext string comparisons
+npm run ctf -- hook ./challenge.elf strcmp
+
+# Run target with ptrace anti-debug bypass
+npm run ctf -- hook ./challenge.elf ptrace
+```
+
+### 4. Constraint Solving & Symbolic Execution
+
+```bash
+# Auto-extract constraints from decompiled function into a Z3 script
+npm run ctf -- template ./challenge.elf check_key solve.py
+python solve.py
+
+# Use angr to solve for the input that reaches the success address
+npm run ctf -- emulate ./challenge.elf --find 0x401337 --avoid 0x401350 --length 24 --prefix "CTF{"
+
+# Run the complete autonomous pipeline
+npm run ctf -- auto-solve ./challenge.elf
+```
+
+### 5. Binary Diffing
+
+```bash
+# Identify modifications between an original binary and a patched binary
+npm run ctf -- diff ./original.elf ./patched.elf
+```
+
+---
+
+## Android Security Analysis (JADX)
+
+`rea-ctf` integrates directly with JADX for mobile reversing:
+
+```bash
+# Inspect APK manifest, permissions, exported components, and attack surface
 node scripts/rea.mjs inspect-android-package ./target.apk
 
-# .NET / C# CIL metadata and P/Invoke boundary analysis
+# Query class inventories
+node scripts/rea.mjs search-android-classes ./target.apk "MainActivity"
+
+# Trace cross-references within DEX bytecode
+node scripts/rea.mjs trace-android-references ./target.apk "com.example.app.SecretValidator"
+```
+
+---
+
+## Application Security Mode
+
+For non-native targets:
+
+```bash
+# Electron / Node.js AST and IPC channel reconstruction
+node scripts/rea.mjs analyze-javascript-application ./extracted-app
+
+# .NET / C# CIL metadata and native P/Invoke boundary inspection
 node scripts/rea.mjs inspect-managed-artifact ./target.dll
 
-# JavaScript bundle source recovery and formatting
+# Recover formatted JavaScript sources with source map provenance
 node scripts/rea.mjs recover-javascript-sources ./bundle.js
 ```
 
 ---
 
-## Engine Discovery
+## Engine Discovery Order
 
-The runtime automatically resolves analysis providers in the following order:
+The runtime discovers analysis engines automatically:
 
-1. `$GHIDRA_INSTALL_DIR` environment variable (if set).
-2. Local repository directories (`../ghidra` or `./ghidra`).
-3. Standard Linux installation paths:
-   - `/usr/share/ghidra` (Kali Linux / Debian package)
-   - `/usr/lib/ghidra`
-   - `/opt/ghidra`
-   - `/usr/local/ghidra`
-4. Standard Windows installation paths:
-   - `C:\tools\ghidra`
-   - `C:\Program Files\ghidra`
-
-### Binary Ninja & IDA Pro
-- **Binary Ninja:** Available via Python API if `/opt/binaryninja` is in `PYTHONPATH`.
-- **IDA Pro / IDA Free 9.x:** Auto-detects local installations and bridges via `config/ida-mcp.json`.
+1. `$GHIDRA_INSTALL_DIR` environment variable
+2. Local workspace directories (`../ghidra` or `./ghidra`)
+3. Standard Linux system paths (`/usr/share/ghidra`, `/opt/ghidra`)
+4. Standard Windows paths (`C:\tools\ghidra`, `C:\Program Files\ghidra`)
+5. `$REA_JADX_MCP_JAR` environment variable or local `../jadx/jadx-headless-mcp-0.7.1-all.jar`
+6. Local IDA Pro / IDA Free detection via `config/ida-mcp.json`
 
 ---
 
 ## Upstream Synchronization
 
-This repository is maintained as a downstream fork of [morluto/rea](https://github.com/morluto/rea). Original documentation is preserved in [README_UPSTREAM.md](README_UPSTREAM.md).
+This repository is maintained as an extended downstream distribution of [morluto/rea](https://github.com/morluto/rea). Original documentation is preserved in [README_UPSTREAM.md](README_UPSTREAM.md).
 
-To pull upstream updates:
 ```bash
 git remote add upstream https://github.com/morluto/rea.git
 git fetch upstream
@@ -129,5 +197,6 @@ git merge upstream/main
 
 ## License
 
-- **Original REA Engine:** MIT License © [morluto](https://github.com/morluto/rea)
+- **REA Engine:** MIT License © [morluto](https://github.com/morluto/rea)
 - **Ghidra Engine:** Apache 2.0 License © [National Security Agency](https://github.com/NationalSecurityAgency/ghidra)
+- **JADX Engine:** Apache 2.0 License © [Skylot](https://github.com/skylot/jadx)
