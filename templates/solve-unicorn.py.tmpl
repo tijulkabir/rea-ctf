@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""
+CTF Function Emulation Template (Unicorn Engine)
+Emulates a specific routine in isolation without launching the full binary.
+"""
+
+from unicorn import *
+from unicorn.x86_const import *
+
+# Memory layout
+BASE_ADDRESS = 0x400000
+STACK_ADDRESS = 0x7FFF0000
+STACK_SIZE = 0x10000
+
+def hook_code(uc, address, size, user_data):
+    # Optional instruction tracer
+    # print(f">>> Tracing instruction at 0x{address:x}, instruction size = {size}")
+    pass
+
+def emulate():
+    print("[*] Initializing Unicorn x86_64 emulator...")
+    mu = Uc(UC_ARCH_X86, UC_MODE_64)
+
+    # Map code memory and stack
+    mu.mem_map(BASE_ADDRESS, 2 * 1024 * 1024)
+    mu.mem_map(STACK_ADDRESS, STACK_SIZE)
+
+    # Set up stack pointer (RSP)
+    mu.reg_write(UC_X86_REG_RSP, STACK_ADDRESS + STACK_SIZE - 0x1000)
+
+    # Raw machine code or extracted function bytes
+    CODE = b"\x90"  # Replace with extracted routine bytes
+
+    mu.mem_write(BASE_ADDRESS, CODE)
+    mu.hook_add(UC_HOOK_CODE, hook_code)
+
+    print("[*] Starting emulation...")
+    try:
+        mu.emu_start(BASE_ADDRESS, BASE_ADDRESS + len(CODE))
+        rax = mu.reg_read(UC_X86_REG_RAX)
+        print(f"[+] Emulation complete. Return value (RAX): 0x{rax:x} ({rax})")
+    except UcError as e:
+        print(f"[-] Emulation fault: {e}")
+
+if __name__ == "__main__":
+    emulate()

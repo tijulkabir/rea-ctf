@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""
+CTF Reverse Engineering Solver Script (angr Symbolic Execution)
+Target: {{TARGET}}
+"""
+
+import sys
+import angr
+import claripy
+
+def solve():
+    binary_path = "{{TARGET}}"
+    print(f"[*] Loading {binary_path} into angr...")
+    p = angr.Project(binary_path, auto_load_libs=False)
+
+    FIND_ADDR = {{FIND_ADDR}}
+    AVOID_ADDRS = {{AVOID_ADDRS}}
+
+    FLAG_LEN = {{FLAG_LEN}}
+    flag_chars = [claripy.BVS(f"flag_{i}", 8) for i in range(FLAG_LEN)]
+    flag = claripy.Concat(*flag_chars)
+
+    state = p.factory.full_init_state(
+        stdin=flag,
+        add_options={
+            angr.options.ZERO_FILL_UNCONSTRAINED_MEMORY,
+            angr.options.LAZY_SOLVES,
+        }
+    )
+
+    # Printable ASCII constraints
+    for c in flag_chars:
+        state.solver.add(claripy.And(c >= 0x20, c <= 0x7E))
+
+    sm = p.factory.simulation_manager(state)
+    print(f"[*] Exploring execution states toward {hex(FIND_ADDR)}...")
+    sm.explore(find=FIND_ADDR, avoid=AVOID_ADDRS)
+
+    if sm.found:
+        found_state = sm.found[0]
+        solution = found_state.solver.eval(flag, cast_to=bytes)
+        print("=" * 60)
+        print(f"[+] Flag found: {solution.decode('latin1', errors='replace')}")
+        print("=" * 60)
+        return solution
+    else:
+        print("[-] Target not reached.")
+        return None
+
+if __name__ == "__main__":
+    solve()
