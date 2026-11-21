@@ -99,6 +99,7 @@ Core Reversing Commands:
   xrefs      <binary> <func|addr>    Find incoming and outgoing cross-references
 
 Combat & Solving Moves:
+  pwn        <subcmd> [args]         Pwn kit: checksec, cyclic, badchars, fmtstr
   detect     <binary>                Detect packing (UPX/VMProtect/Themida), entropy & anomalies
   diff       <binA> <binB>           Binary comparison (procedure diff & modifications)
   template   <binary> [func] [out]   Smart solver generator (auto-extracts Z3 constraints)
@@ -722,6 +723,44 @@ switch (command) {
         : funcOrOut || "solve.py");
     const func = funcOrOut && !funcOrOut.endsWith(".py") ? funcOrOut : null;
     generateSolveTemplate(target, func, out);
+    break;
+  }
+
+  case "pwn": {
+    const sub = args[1];
+    const rest = args.slice(2);
+    if (!sub) {
+      console.error(
+        "Usage: npm run ctf -- pwn <checksec|cyclic|badchars|fmtstr> [arguments]",
+      );
+      console.error("Examples:");
+      console.error("  npm run ctf -- pwn checksec <binary>");
+      console.error("  npm run ctf -- pwn cyclic --length 64");
+      console.error("  npm run ctf -- pwn cyclic --find 0x6161616c");
+      console.error('  npm run ctf -- pwn badchars --exclude "00 0a 0d"');
+      console.error("  npm run ctf -- pwn fmtstr --max 20");
+      process.exit(1);
+    }
+    const py = resolvePython();
+    if (!py) {
+      console.error("[-] Python 3 not found.");
+      process.exit(3);
+    }
+    const kit = join(packageRoot, "scripts", "lib", "pwn-kit.py");
+    // checksec takes a binary (resolve it); others are offline math.
+    if (sub === "checksec") {
+      if (!rest[0]) {
+        console.error("Usage: npm run ctf -- pwn checksec <binary>");
+        process.exit(1);
+      }
+      const t = resolveTarget(rest[0]);
+      rest[0] = t;
+    }
+    const proc = spawn(py.cmd, [...py.args, kit, sub, ...rest], {
+      stdio: "inherit",
+      env: process.env,
+    });
+    proc.on("exit", (c) => process.exit(c ?? 0));
     break;
   }
 
