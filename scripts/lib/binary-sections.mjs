@@ -41,7 +41,7 @@ export function parseElfSections(buffer) {
   } else {
     shoff = readU32(0x20);
     shentsize = readU16(0x2e);
-    shnum = readU32(0x30);
+    shnum = readU16(0x30); // Elf32_Half e_shnum (u16); e_shstrndx follows at 0x32
     shstrndx = readU16(0x32);
   }
 
@@ -81,16 +81,23 @@ export function parseElfSections(buffer) {
     const nameOff = readU32(entryOff);
     let fileOffset = 0;
     let fileSize = 0;
+    let virtualAddress = 0;
+    let shType = 0;
 
     if (is64) {
+      shType = readU32(entryOff + 4);
+      virtualAddress = readU64(entryOff + 16);
       fileOffset = readU64(entryOff + 24);
       fileSize = readU64(entryOff + 32);
     } else {
+      shType = readU32(entryOff + 4);
+      virtualAddress = readU32(entryOff + 12);
       fileOffset = readU32(entryOff + 16);
       fileSize = readU32(entryOff + 20);
     }
 
-    if (fileSize <= 0) continue;
+    if (fileSize <= 0 || shType === 8 /* SHT_NOBITS occupies no file bytes */)
+      continue;
 
     let name = "";
     if (
@@ -119,6 +126,7 @@ export function parseElfSections(buffer) {
       name,
       fileOffset,
       fileSize,
+      virtualAddress: virtualAddress > 0 ? virtualAddress : null,
     });
   }
 
@@ -139,15 +147,31 @@ export function parsePeSections(buffer) {
     }
     const numSec = buffer.readUInt16LE(peOff + 6);
     const optHdrSize = buffer.readUInt16LE(peOff + 20);
-    let secOff = peOff + 24 + optHdrSize;
+    const opt = peOff + 24;
+    let imageBase = 0;
+    if (opt + 32 <= buffer.length) {
+      const magic = buffer.readUInt16LE(opt);
+      imageBase =
+        magic === 0x20b
+          ? Number(buffer.readBigUInt64LE(opt + 24))
+          : buffer.readUInt32LE(opt + 28);
+    }
+    let secOff = opt + optHdrSize;
     const sections = [];
     for (let i = 0; i < numSec && secOff + 40 <= buffer.length; i++) {
       const name = buffer
         .toString("utf8", secOff, secOff + 8)
         .replace(/\0+$/, "");
+      const rva = buffer.readUInt32LE(secOff + 12);
       const fileSize = buffer.readUInt32LE(secOff + 16);
       const fileOffset = buffer.readUInt32LE(secOff + 20);
-      if (fileSize > 0) sections.push({ name, fileOffset, fileSize });
+      if (fileSize > 0)
+        sections.push({
+          name,
+          fileOffset,
+          fileSize,
+          virtualAddress: imageBase + rva,
+        });
       secOff += 40;
     }
     return sections;
@@ -160,6 +184,7 @@ export function detectBinaryFormat(buffer, filePath = "") {
   const ext = (filePath.toLowerCase().split(".").pop() || "").trim();
   let isDll = ext === "dll" || ext === "so" || ext === "dylib";
   let format = "unknown";
+  let bits = null;
 
   if (buffer && buffer.length >= 0x40 && buffer.readUInt16LE(0) === 0x5a4d) {
     try {
@@ -169,6 +194,9 @@ export function detectBinaryFormat(buffer, filePath = "") {
         buffer.toString("utf8", peOff, peOff + 4) === "PE\0\0"
       ) {
         format = "pe";
+        if (peOff + 26 <= buffer.length) {
+          bits = buffer.readUInt16LE(peOff + 24) === 0x20b ? 64 : 32;
+        }
         const characteristics = buffer.readUInt16LE(peOff + 22);
         if ((characteristics & 0x2000) !== 0) {
           isDll = true;
@@ -184,6 +212,7 @@ export function detectBinaryFormat(buffer, filePath = "") {
     buffer[3] === 0x46
   ) {
     format = "elf";
+    bits = buffer[4] === 2 ? 64 : 32;
     try {
       const isLE = buffer[5] === 1;
       const readU16 = (off) =>
@@ -195,7 +224,7 @@ export function detectBinaryFormat(buffer, filePath = "") {
     } catch {}
   }
 
-  return { format, isDll };
+  return { format, isDll, bits };
 }
 
 export function parseSections(stdout, buffer) {
@@ -208,6 +237,10 @@ export function parseSections(stdout, buffer) {
           name: String(s.name ?? s.sectionName ?? "?"),
           fileOffset: Number(s.fileOffset ?? s.offset ?? s.file_offset ?? 0),
           fileSize: Number(s.fileSize ?? s.size ?? s.file_size ?? 0),
+          virtualAddress:
+            (s.virtualAddress ?? s.address ?? s.vaddr ?? null)
+              ? Number(s.virtualAddress ?? s.address ?? s.vaddr)
+              : null,
         }))
         .filter((s) => s.fileSize > 0);
       if (res.length > 0) return res;

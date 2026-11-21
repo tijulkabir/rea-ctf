@@ -51,7 +51,7 @@ rule SHA256_Constants {
     meta:
         description = "SHA-256 K constants"
     strings:
-        $k = { 98 2F 8A 42 91 44 37 71 CF 4C 64 B5 15 F8 8D E9 }
+        $k = { 98 2F 8A 42 91 44 37 71 CF FB C0 B5 A5 DB B5 E9 }
     condition:
         $k
 }
@@ -105,13 +105,16 @@ def main():
         desc = m.meta.get("description", "Pattern match")
         print(f"\n[+] Rule: {m.rule}")
         print(f"    Description: {desc}")
-        for match_instance in m.strings:
-            # yara match string format: (offset, identifier, data)
-            offset = match_instance[0]
-            ident = match_instance[1]
-            data = match_instance[2]
-            preview = repr(data[:48])[1:-1]
-            print(f"    - Offset: 0x{offset:X} | Ident: {ident} | Preview: {preview}")
+        for s in m.strings:
+            if hasattr(s, "instances"):
+                # yara-python >= 4.3: StringMatch(identifier, instances[offset, matched_data])
+                hits = [(inst.offset, s.identifier, inst.matched_data) for inst in s.instances]
+            else:
+                # yara-python < 4.3: (offset, identifier, data) tuples
+                hits = [(s[0], s[1], s[2])]
+            for offset, ident, data in hits:
+                preview = repr(data[:48])[1:-1]
+                print(f"    - Offset: 0x{offset:X} | Ident: {ident} | Preview: {preview}")
 
 if __name__ == "__main__":
     main()

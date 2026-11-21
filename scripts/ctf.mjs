@@ -8,7 +8,14 @@
 
 import { dirname, join, resolve, basename } from "node:path";
 import { fileURLToPath } from "node:url";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  writeFileSync,
+  mkdtempSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 
 import {
@@ -17,7 +24,16 @@ import {
   entropyOfSlice,
   detectPackersBySection,
 } from "./lib/packer-signatures.mjs";
-import { extractConstraints } from "./lib/constraint-extractor.mjs";
+import {
+  extractConstraints,
+  renderSolverScript,
+} from "./lib/constraint-extractor.mjs";
+import {
+  recoverStructsFromPseudocode,
+  recoverStructsFromPcode,
+  renderStructsC,
+} from "./lib/struct-recovery.mjs";
+import { scanCryptoTables, formatCryptoFinding } from "./lib/crypto-tables.mjs";
 import { ANTI_RE_PATTERNS } from "./lib/anti-re-patterns.mjs";
 import { renderCallGraph } from "./lib/callgraph-render.mjs";
 import { buildCallGraph } from "./lib/callgraph-build.mjs";
@@ -124,6 +140,11 @@ Combat & Solving Moves:
   auto-solve <binary>                Autonomous pipeline (triage -> callgraph -> taint -> SMT)
   doctor                             Verify Ghidra, Java, JADX, and engine health
 
+Layout, Micro-Execution & Crypto Recognition (Phase 9):
+  struct     <binary> <func> [opts]  Recover struct fields & pointer offsets as C (--pcode, --json, --model)
+  microexec  <binary> --start <a>    Unicorn slice oracle: --mode run | probe | invert --target <hex>
+  crypto     <binary> [--json]       Identify S-boxes, rolling permutations, MDS matrices, hash/cipher tables
+
 Examples:
   npm run ctf -- detect ./challenge.exe
   npm run ctf -- traps ./challenge.elf
@@ -134,6 +155,9 @@ Examples:
   npm run ctf -- callgraph ./challenge.elf main mermaid
   npm run ctf -- diff ./orig.elf ./patched.elf
   npm run ctf -- auto-solve ./challenge.elf
+  npm run ctf -- struct ./challenge.elf parse_packet --pcode
+  npm run ctf -- crypto ./challenge.exe
+  npm run ctf -- microexec ./challenge.elf --start 0x401200 --input-reg rdi --len-reg rsi --mode invert --target 1022314f
 `);
 }
 
@@ -147,6 +171,48 @@ function resolveTarget(pathArg) {
     process.exit(1);
   }
   return absPath;
+}
+
+/** Split argv into positionals and --flags (boolean or value-taking). */
+function splitFlags(list, booleanFlags, valueFlags) {
+  const pos = [];
+  const opts = {};
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (a.startsWith("--")) {
+      const name = a.slice(2);
+      if (booleanFlags.includes(name)) opts[name] = true;
+      else if (valueFlags.includes(name)) {
+        if (i + 1 >= list.length) {
+          console.error(`[-] --${name} requires a value`);
+          process.exit(1);
+        }
+        opts[name] = list[++i];
+      } else {
+        console.error(`[-] Unknown option --${name}`);
+        process.exit(1);
+      }
+    } else pos.push(a);
+  }
+  return { pos, opts };
+}
+
+function emitStructs(result, asJson) {
+  if (asJson) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  if (!result.structs.length) {
+    console.error(
+      `[-] No pointer-relative memory accesses recovered (source: ${result.source}).`,
+    );
+    process.exit(2);
+  }
+  console.log(renderStructsC(result));
+  const fields = result.structs.reduce((n, s) => n + s.fields.length, 0);
+  console.error(
+    `[+] ${result.structs.length} struct(s), ${fields} field(s) recovered from ${result.source}${result.records !== undefined ? ` (${result.records} P-code access records)` : ""}.`,
+  );
 }
 
 function runReaCommand(cmdArgs) {
@@ -183,8 +249,7 @@ function generateSolveTemplate(
     process.exit(1);
   }
 
-  let extractedCode = "";
-  let flagLen = 32;
+  let extraction = { flagLength: 32, constraints: [] };
 
   if (targetFunc) {
     console.log(
@@ -207,35 +272,28 @@ function generateSolveTemplate(
       },
     );
     if (proc.stdout) {
-      const result = extractConstraints(proc.stdout);
-      flagLen = result.flagLength;
+      extraction = extractConstraints(proc.stdout);
       console.log(
-        `[+] Auto-extracted ${result.constraints.length} constraint(s). Estimated flag length: ${flagLen}`,
+        `[+] Auto-extracted ${extraction.constraints.length} constraint(s). Estimated flag length: ${extraction.flagLength}`,
       );
-      extractedCode = result.constraints
-        .map((c) => {
-          const indentedCode = c.code
-            .split("\n")
-            .map((line) => (line.startsWith("    ") ? line : `    ${line}`))
-            .join("\n");
-          return `    # ${c.comment}\n${indentedCode}`;
-        })
-        .join("\n\n");
+      for (const l of extraction.nonLinearLoops) {
+        console.log(
+          `[!] Non-linear loop over '${l.loopVar}' (${l.ops.join(", ")}) not modelled statically — use 'microexec --mode invert'${l.targetHex ? ` --target ${l.targetHex}` : ""}`,
+        );
+      }
     }
   }
 
   const tmplFile = join(packageRoot, "templates", "solve-z3.py.tmpl");
-  let script = "";
-  if (existsSync(tmplFile)) {
-    script = readFileSync(tmplFile, "utf8");
-    script = script.replace("{{FLAG_LEN}}", String(flagLen));
-    script = script.replace("{{PREFIX}}", "CTF{");
-    script = script.replace(
-      "{{CONSTRAINTS}}",
-      extractedCode ||
-        "    # (Add custom constraints here e.g. s.add(flag[0] ^ 0x42 == 0x13))",
-    );
+  if (!existsSync(tmplFile)) {
+    console.error(`[-] Solver template missing: ${tmplFile}`);
+    process.exit(1);
   }
+  const script = renderSolverScript(
+    readFileSync(tmplFile, "utf8"),
+    extraction,
+    "CTF{",
+  );
 
   writeFileSync(outAbs, script, "utf8");
   console.log(`[+] Generated CTF solver script: ${outAbs}`);
@@ -1009,6 +1067,176 @@ switch (command) {
     }
     const s = join(packageRoot, "scripts", "lib", "ebpf-disasm.py");
     const proc = spawn(py.cmd, [...py.args, s, target, ...args.slice(2)], {
+      stdio: "inherit",
+      env: process.env,
+    });
+    proc.on("exit", (c) => process.exit(c ?? 0));
+    break;
+  }
+
+  case "struct": {
+    const { pos, opts } = splitFlags(
+      args.slice(1),
+      ["pcode", "json"],
+      ["model", "from-file"],
+    );
+    const usage =
+      "Usage: npm run ctf -- struct <binary> <func|0xaddr|*> [--pcode] [--json] [--model lp64|llp64|ilp32]\n" +
+      "       npm run ctf -- struct --from-file <pseudocode.c> [--json] [--model lp64|llp64|ilp32]";
+    if (opts.model && !["lp64", "llp64", "ilp32"].includes(opts.model)) {
+      console.error(`[-] Unknown data model '${opts.model}'.\n${usage}`);
+      process.exit(1);
+    }
+    let result;
+    if (opts["from-file"]) {
+      const src = resolveTarget(opts["from-file"]);
+      result = recoverStructsFromPseudocode(readFileSync(src, "utf8"), {
+        dataModel: opts.model || "lp64",
+      });
+    } else {
+      const target = resolveTarget(pos[0]);
+      const func = pos[1];
+      if (!target || !func) {
+        console.error(usage);
+        process.exit(1);
+      }
+      const buf = readFileSync(target);
+      const fmt = detectBinaryFormat(buf, target);
+      const model =
+        opts.model ||
+        (fmt.bits === 32 ? "ilp32" : fmt.format === "pe" ? "llp64" : "lp64");
+      if (opts.pcode) {
+        const work = mkdtempSync(join(tmpdir(), "rea-struct-"));
+        const outFile = join(work, "accesses.jsonl");
+        console.error(
+          `[*] Walking high P-code LOAD/STORE chains for '${func}' (Ghidra headless)...`,
+        );
+        let tail = "";
+        let proc;
+        try {
+          proc = runGhidraScript(
+            target,
+            join(
+              packageRoot,
+              "scripts",
+              "lib",
+              "ghidra-scripts",
+              "StructRecover.java",
+            ),
+            [func, outFile],
+            { stdio: ["ignore", "pipe", "pipe"] },
+          );
+        } catch (e) {
+          console.error(`[-] ${e.message}`);
+          process.exit(4);
+        }
+        const keep = (d) => {
+          tail = (tail + d.toString()).slice(-6000);
+        };
+        proc.stdout.on("data", keep);
+        proc.stderr.on("data", keep);
+        proc.on("exit", (code) => {
+          const ok = existsSync(outFile);
+          if (code !== 0 || !ok) {
+            console.error(
+              `[-] Ghidra headless failed (exit ${code}). Last output:\n${tail}`,
+            );
+            rmSync(work, { recursive: true, force: true });
+            process.exit(4);
+          }
+          const r = recoverStructsFromPcode(readFileSync(outFile, "utf8"), {
+            dataModel: model,
+          });
+          rmSync(work, { recursive: true, force: true });
+          emitStructs(r, opts.json);
+        });
+        break;
+      }
+      const reaScript = join(packageRoot, "scripts", "rea.mjs");
+      const dec = spawnSync(
+        process.execPath,
+        [
+          reaScript,
+          "decompile",
+          target,
+          func,
+          "--filter-output",
+          "normalized_result",
+        ],
+        { encoding: "utf8", env: process.env, maxBuffer: 32 * 1024 * 1024 },
+      );
+      if (dec.status !== 0 || !dec.stdout || dec.stdout.trim().length < 10) {
+        console.error(
+          `[-] Decompilation of '${func}' failed (exit ${dec.status}). Retry with --pcode or an 0x address.`,
+        );
+        if (dec.stderr)
+          console.error(dec.stderr.trim().split("\n").slice(-5).join("\n"));
+        process.exit(2);
+      }
+      result = recoverStructsFromPseudocode(dec.stdout, { dataModel: model });
+    }
+    emitStructs(result, opts.json);
+    break;
+  }
+
+  case "crypto": {
+    const { pos, opts } = splitFlags(args.slice(1), ["json", "no-generic"], []);
+    const target = resolveTarget(pos[0]);
+    if (!target) {
+      console.error(
+        "Usage: npm run ctf -- crypto <binary> [--json] [--no-generic]",
+      );
+      process.exit(1);
+    }
+    const buf = readFileSync(target);
+    const sections = parseSections("", buf);
+    const t0 = Date.now();
+    const findings = scanCryptoTables(buf, {
+      sections,
+      generic: !opts["no-generic"],
+    });
+    if (opts.json) {
+      console.log(
+        JSON.stringify({ target, bytes: buf.length, findings }, null, 2),
+      );
+      break;
+    }
+    console.log(
+      `\n==== CRYPTO TABLE & S-BOX SCAN: ${basename(target)} (${buf.length} bytes, ${Date.now() - t0} ms) ====`,
+    );
+    if (!findings.length) {
+      console.log(
+        "[+] No known cryptographic tables, bijective S-boxes, or MDS matrices found.",
+      );
+    } else {
+      for (const f of findings) console.log(`  ${formatCryptoFinding(f)}`);
+      const fams = [...new Set(findings.map((f) => f.family))];
+      console.log(
+        `\n[!] ${findings.length} finding(s); families: ${fams.join(", ")}`,
+      );
+    }
+    console.log("====\n");
+    break;
+  }
+
+  case "microexec": {
+    const rest = args.slice(1);
+    const usage =
+      "Usage: npm run ctf -- microexec <binary> --start <0xaddr> [--until <0xaddr>] [--input-reg rdi] [--len-reg rsi]\n" +
+      "                                [--output-reg rdx] [--mode run|probe|invert] [--input-str S | --input HEX] [--target HEX]\n" +
+      "       npm run ctf -- microexec --code <hex> --arch x86_64 --start 0x10000 ...";
+    if (!rest.length || !rest.includes("--start")) {
+      console.error(usage);
+      process.exit(1);
+    }
+    if (rest[0] && !rest[0].startsWith("--")) rest[0] = resolveTarget(rest[0]);
+    const py = resolvePython();
+    if (!py || !pythonHasModule(py, "unicorn")) {
+      console.error("[-] unicorn unavailable (pip install unicorn).");
+      process.exit(3);
+    }
+    const script = join(packageRoot, "scripts", "lib", "microexec.py");
+    const proc = spawn(py.cmd, [...py.args, script, ...rest], {
       stdio: "inherit",
       env: process.env,
     });

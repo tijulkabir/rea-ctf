@@ -84,6 +84,8 @@ export function extractConstraints(pseudocode, flagVar = "flag") {
       startVal,
       bound,
       bodySnippet: afterLoop,
+      body: loopBody(pseudocode, loopMatch.index + loopMatch[0].length),
+      matched: false,
     });
   }
 
@@ -105,6 +107,7 @@ export function extractConstraints(pseudocode, flagVar = "flag") {
   // 3. Process each detected loop for body equations
   for (const loop of detectedLoops) {
     const { loopVar, startVal, bound, bodySnippet } = loop;
+    const before = constraints.length;
     const bodyLines = bodySnippet.split(/\r?\n/).slice(0, 10);
 
     for (const bl of bodyLines) {
@@ -226,6 +229,31 @@ export function extractConstraints(pseudocode, flagVar = "flag") {
         continue;
       }
     }
+    loop.matched = constraints.length > before;
+  }
+
+  // 3b. Loops that touch the input but matched no linear template: classify the
+  //     transform so the pipeline can hand them to the micro-execution oracle.
+  const unmatchedLoops = [];
+  for (const loop of detectedLoops) {
+    if (loop.matched || !loop.body) continue;
+    const info = classifyLoopTransform(loop.body, loop.loopVar, inputVarGroup);
+    if (!info.touchesInput) continue;
+    const targetHex =
+      info.targetTable && tables[info.targetTable]
+        ? Buffer.from(
+            tables[info.targetTable].slice(0, loop.bound).map((v) => v & 0xff),
+          ).toString("hex")
+        : null;
+    unmatchedLoops.push({
+      loopVar: loop.loopVar,
+      bound: loop.bound,
+      ops: info.ops,
+      nonLinear: info.nonLinear,
+      targetTable: info.targetTable,
+      targetHex,
+      body: loop.body.trim(),
+    });
   }
 
   // 4. Also run unrolled static checks
@@ -314,5 +342,152 @@ export function extractConstraints(pseudocode, flagVar = "flag") {
     flagLength: detectedFlagLen,
     tables,
     constraints,
+    unmatchedLoops,
+    nonLinearLoops: unmatchedLoops.filter((l) => l.nonLinear),
   };
+}
+
+/** Body text of the loop whose header ends at `headerEnd` (brace-matched, or single statement). */
+export function loopBody(src, headerEnd) {
+  let i = headerEnd;
+  // headerEnd sits after "for (init; cond;" — skip the increment clause to the closing ')'
+  let depth = 1;
+  while (i < src.length && depth > 0) {
+    if (src[i] === "(") depth++;
+    else if (src[i] === ")") depth--;
+    i++;
+  }
+  while (i < src.length && /\s/.test(src[i])) i++;
+  if (src[i] !== "{") {
+    const semi = src.indexOf(";", i);
+    return semi < 0 ? src.slice(i) : src.slice(i, semi + 1);
+  }
+  const open = i;
+  depth = 0;
+  for (; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}") {
+      depth--;
+      if (depth === 0) return src.slice(open + 1, i);
+    }
+  }
+  return src.slice(open + 1);
+}
+
+/**
+ * Variables carried across iterations: assigned in the body AND read before
+ * (or within the right-hand side of) their first assignment in program order.
+ */
+export function loopCarriedVars(body, loopVar) {
+  const stmts = body
+    .split(/;|\{|\}/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const assigned = new Set();
+  for (const s of stmts) {
+    const m = s.match(/^([A-Za-z_]\w*)\s*(?:[+\-*/%&|^]|<<|>>)?=(?!=)/);
+    if (m && m[1] !== loopVar) assigned.add(m[1]);
+  }
+  const carried = [];
+  for (const name of assigned) {
+    const word = new RegExp(`\\b${name}\\b`);
+    for (const s of stmts) {
+      const m = s.match(
+        /^([A-Za-z_]\w*)\s*((?:[+\-*/%&|^]|<<|>>)?)=(?!=)(.*)$/,
+      );
+      if (m && m[1] === name) {
+        if (m[2] || word.test(m[3])) carried.push(name); // compound op or self-referencing first assignment
+        break;
+      }
+      if (word.test(s)) {
+        carried.push(name); // read before first assignment
+        break;
+      }
+    }
+  }
+  return carried;
+}
+
+/** Operation inventory of a loop body relative to its induction variable. */
+export function classifyLoopTransform(body, loopVar, inputVarGroup) {
+  const v = loopVar.replace(/[^\w]/g, "");
+  const elem = `(?:${inputVarGroup}\\s*\\[\\s*${v}\\s*\\]|\\*\\s*\\([^()]*\\)\\s*\\(\\s*${inputVarGroup}\\s*\\+\\s*(?:\\([^()]*\\)\\s*)?${v}\\s*\\))`;
+  const touchesInput = new RegExp(elem).test(body);
+  const ops = [];
+  if (
+    /<<\s*(?:0x[0-9a-fA-F]+|\d+)[^;]*\|[^;]*>>|>>\s*(?:0x[0-9a-fA-F]+|\d+)[^;]*\|[^;]*<</.test(
+      body,
+    )
+  )
+    ops.push("rotate");
+  else if (/<<|>>/.test(body)) ops.push("shift");
+  if (
+    /[\w)\]]\s*\*\s*(?:0x[0-9a-fA-F]+|\d+)\b|\b(?:0x[0-9a-fA-F]+|\d+)\s*\*\s*[\w(]/.test(
+      body,
+    )
+  )
+    ops.push("multiply");
+  if (
+    /[\w)\]]\s*%\s*[\w(]/.test(body) &&
+    !new RegExp(`\\[\\s*${v}\\s*%`).test(body)
+  )
+    ops.push("modulo");
+  if (
+    new RegExp(`\\b[A-Za-z_]\\w*\\s*\\[[^\\]]*${inputVarGroup}\\s*\\[`).test(
+      body,
+    )
+  )
+    ops.push("sbox_lookup");
+  if (
+    new RegExp(`\\[\\s*${v}\\s*[-+]\\s*\\d+\\s*\\]`).test(body) ||
+    loopCarriedVars(body, v).length
+  )
+    ops.push("chained_state");
+  if (/\^/.test(body)) ops.push("xor");
+  if (/[\w)\]]\s*[+-]\s*[\w(]/.test(body)) ops.push("add");
+  const nonLinear = ops.some((o) =>
+    [
+      "rotate",
+      "shift",
+      "multiply",
+      "modulo",
+      "sbox_lookup",
+      "chained_state",
+    ].includes(o),
+  );
+  const tm =
+    body.match(
+      new RegExp(`(?:==|!=)\\s*([A-Za-z_]\\w*)\\s*\\[\\s*${v}\\s*\\]`),
+    ) ||
+    body.match(
+      new RegExp(`\\b([A-Za-z_]\\w*)\\s*\\[\\s*${v}\\s*\\]\\s*(?:==|!=)`),
+    );
+  const targetTable =
+    tm && !new RegExp(`^${inputVarGroup}$`).test(tm[1]) ? tm[1] : null;
+  return { touchesInput, ops, nonLinear, targetTable };
+}
+
+/** Render extracted constraints as an indented Python block for solve-z3.py.tmpl. */
+export function renderConstraintBlock(constraints) {
+  return constraints
+    .map((c) => {
+      const code = c.code
+        .split("\n")
+        .map((line) => (line.startsWith("    ") ? line : `    ${line}`))
+        .join("\n");
+      const comment = String(c.comment).replace(/[\r\n]+/g, " ");
+      return `    # ${comment}\n${code}`;
+    })
+    .join("\n\n");
+}
+
+/** Fill solve-z3.py.tmpl from an extraction result. */
+export function renderSolverScript(template, extraction, prefix = "") {
+  const block = extraction.constraints.length
+    ? renderConstraintBlock(extraction.constraints)
+    : "    # (Add custom constraints here e.g. s.add(flag[0] ^ 0x42 == 0x13))";
+  return template
+    .replace("{{FLAG_LEN}}", String(extraction.flagLength))
+    .replace("{{PREFIX}}", prefix)
+    .replace("{{CONSTRAINTS}}", () => block);
 }

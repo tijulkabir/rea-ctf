@@ -3,12 +3,20 @@
  * Autonomous, multi-phase reversing pipeline that chains triage, per-section packing,
  * trustworthy trap scanning, crypto constant search, real callgraph BFS, source-to-sink taint,
  * constraint extraction, SMT/Z3 solving, and concolic execution fallback.
+ * Phase 9: native crypto-table / S-box / MDS recognition (stage 3), struct
+ * layout recovery of the candidate (stage 7), and micro-execution hand-off for
+ * non-linear loops the static extractor cannot model (stage 8).
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve, basename } from "node:path";
 import { spawnSync } from "node:child_process";
-import { extractConstraints } from "./constraint-extractor.mjs";
+import {
+  extractConstraints,
+  renderSolverScript,
+} from "./constraint-extractor.mjs";
+import { scanCryptoTables, formatCryptoFinding } from "./crypto-tables.mjs";
+import { recoverStructsFromPseudocode } from "./struct-recovery.mjs";
 import {
   PACKER_SIGNATURES,
   calculateEntropy,
@@ -19,7 +27,12 @@ import { ANTI_RE_PATTERNS } from "./anti-re-patterns.mjs";
 import { resolvePython } from "./proc-env.mjs";
 import { buildCallGraph } from "./callgraph-build.mjs";
 import { traceTaint } from "./taint-tracker.mjs";
-import { parseSections } from "./binary-sections.mjs";
+import { parseSections, detectBinaryFormat } from "./binary-sections.mjs";
+
+function dataModelFor(fmt) {
+  if (fmt.bits === 32) return "ilp32";
+  return fmt.format === "pe" ? "llp64" : "lp64";
+}
 
 export function runAutoSolve(targetPath, packageRoot) {
   const binaryName = basename(targetPath);
@@ -95,8 +108,22 @@ export function runAutoSolve(targetPath, packageRoot) {
     console.log("    [+] No anti-debug or evasion traps detected.");
   }
 
-  // [3/8] YARA CRYPTO & CONSTANT SCAN
-  console.log("\n[*] [3/8] Scanning cryptographic constants...");
+  // [3/8] CRYPTO TABLES (native, Phase 9.3) + YARA CONSTANT SCAN
+  console.log(
+    "\n[*] [3/8] Scanning cryptographic tables, S-boxes & constants...",
+  );
+  const cryptoFindings = scanCryptoTables(fileBytes, { sections });
+  for (const f of cryptoFindings.slice(0, 12)) {
+    console.log(`    [+] ${formatCryptoFinding(f)}`);
+  }
+  if (cryptoFindings.length > 12) {
+    console.log(
+      `    ... and ${cryptoFindings.length - 12} more (npm run ctf -- crypto <binary>)`,
+    );
+  }
+  if (!cryptoFindings.length) {
+    console.log("    [-] No native table / S-box / MDS matches.");
+  }
   if (py) {
     const yaraScript = join(packageRoot, "scripts", "lib", "yara-scan.py");
     const yaraProc = spawnSync(py.cmd, [...py.args, yaraScript, targetPath], {
@@ -106,9 +133,8 @@ export function runAutoSolve(targetPath, packageRoot) {
       const lines = yaraProc.stdout
         .split("\n")
         .filter((l) => l.startsWith("[+]"));
-      for (const l of lines) console.log(`    ${l}`);
-      if (lines.length === 0)
-        console.log("    [-] No standard crypto tables detected.");
+      for (const l of lines) console.log(`    YARA ${l}`);
+      if (lines.length === 0) console.log("    [-] YARA: no rule matches.");
     }
   } else {
     console.log("    [-] Python 3 not available; skipping crypto scan.");
@@ -196,8 +222,9 @@ export function runAutoSolve(targetPath, packageRoot) {
 
   const pseudocode = decompileProc.stdout || "";
   let constraintsExtracted = 0;
+  let extraction = null;
   if (pseudocode && pseudocode.length > 20) {
-    const extraction = extractConstraints(pseudocode);
+    extraction = extractConstraints(pseudocode);
     constraintsExtracted = extraction.constraints.length;
     console.log(`    [+] Decompiled ${pseudocode.split("\n").length} lines.`);
     console.log(
@@ -207,28 +234,46 @@ export function runAutoSolve(targetPath, packageRoot) {
     if (constraintsExtracted > 0) {
       const solverPath = resolve(process.cwd(), "auto_solve.py");
       const tmplPath = join(packageRoot, "templates", "solve-z3.py.tmpl");
-      let solverCode = "";
-      if (existsSync(tmplPath)) {
-        solverCode = readFileSync(tmplPath, "utf8");
-        solverCode = solverCode.replace(
-          "{{FLAG_LEN}}",
-          String(extraction.flagLength),
+      if (!existsSync(tmplPath)) {
+        console.log(`    [-] Solver template missing: ${tmplPath}`);
+      } else {
+        const solverCode = renderSolverScript(
+          readFileSync(tmplPath, "utf8"),
+          extraction,
+          "",
         );
-        solverCode = solverCode.replace("{{PREFIX}}", "");
-        const constraintLines = extraction.constraints
-          .map((c) => `    # ${c.comment}\n    ${c.code}`)
-          .join("\n");
-        solverCode = solverCode.replace("{{CONSTRAINTS}}", constraintLines);
+        writeFileSync(solverPath, solverCode, "utf8");
+        console.log(`    [+] Saved Z3 solver script: ${solverPath}`);
+        if (py) {
+          console.log("    [*] Executing Z3 solver...");
+          const z3Proc = spawnSync(py.cmd, [...py.args, solverPath], {
+            encoding: "utf8",
+          });
+          if (z3Proc.stdout) console.log(z3Proc.stdout.trim());
+          if (z3Proc.status !== 0 && z3Proc.stderr) {
+            console.log(
+              `    [-] Solver error: ${z3Proc.stderr.trim().split("\n").slice(-1)[0]}`,
+            );
+          }
+        }
       }
-      writeFileSync(solverPath, solverCode, "utf8");
-      console.log(`    [+] Saved Z3 solver script: ${solverPath}`);
-      if (py) {
-        console.log("    [*] Executing Z3 solver...");
-        const z3Proc = spawnSync(py.cmd, [...py.args, solverPath], {
-          encoding: "utf8",
-        });
-        if (z3Proc.stdout) console.log(z3Proc.stdout.trim());
+    }
+
+    const layout = recoverStructsFromPseudocode(pseudocode, {
+      dataModel: dataModelFor(detectBinaryFormat(fileBytes, targetPath)),
+    });
+    if (layout.structs.length) {
+      console.log(
+        `    [+] Recovered ${layout.structs.length} struct layout(s) from pointer accesses:`,
+      );
+      for (const st of layout.structs.slice(0, 4)) {
+        console.log(
+          `        struct ${st.name}: ${st.fields.length} field(s), size >= 0x${st.size.toString(16)}`,
+        );
       }
+      console.log(
+        `        Full C layout: npm run ctf -- struct <binary> ${candidateFunc} [--pcode]`,
+      );
     }
   } else {
     console.log("    [-] Decompilation did not yield code.");
@@ -236,6 +281,28 @@ export function runAutoSolve(targetPath, packageRoot) {
 
   // [8/8] CONCOLIC / SYMBOLIC FALLBACK ON THIN CONSTRAINTS
   console.log("\n[*] [8/8] Checking concolic / symbolic fallback necessity...");
+  const nonLinear = extraction?.nonLinearLoops ?? [];
+  if (nonLinear.length) {
+    const fmt = detectBinaryFormat(fileBytes, targetPath);
+    const named = candidateFunc.match(/^(?:FUN|sub)_([0-9a-fA-F]+)$/);
+    const start = named
+      ? `0x${named[1]}`
+      : `<entry of ${candidateFunc}: npm run ctf -- disasm <binary> ${candidateFunc}>`;
+    const argReg = fmt.bits === 32 ? null : fmt.format === "pe" ? "rcx" : "rdi";
+    for (const l of nonLinear) {
+      console.log(
+        `    [!] Non-linear loop over '${l.loopVar}' (bound ${l.bound}; ops: ${l.ops.join(", ")}) is outside the static algebra.`,
+      );
+      console.log(
+        `        Probe:  npm run ctf -- microexec ${targetPath} --start ${start}${argReg ? ` --input-reg ${argReg}` : ""} --input-len ${l.bound} --mode probe`,
+      );
+      if (l.targetHex) {
+        console.log(
+          `        Invert: add --until <compare addr> --output-addr <transformed buffer> --mode invert --target ${l.targetHex}  ('${l.targetTable}')`,
+        );
+      }
+    }
+  }
   if (constraintsExtracted === 0) {
     console.log(
       "    [*] Thin static constraints. Recommending symbolic exploration or concolic handoff:",
