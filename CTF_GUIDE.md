@@ -258,3 +258,133 @@ node scripts/rea.mjs inspect-android-package challenge.apk
 # Search for flag validation classes
 node scripts/rea.mjs search-android-classes challenge.apk "FlagValidator"
 ```
+
+---
+
+## Phase 7: Dataflow Taint Tracking (`taint`)
+
+Trace attacker-controlled input directly to critical sinks without manual disassembly:
+
+```bash
+npm run ctf -- taint ./challenge.elf main
+```
+
+- **Tracked Sources:** `argv`, `getenv`, `scanf`, `read`, `recv`, `fgets`, `fread`
+- **Tracked Sinks:** `system`, `popen`, `exec*`, `strcpy`, `strcat`, `sprintf`, `memcpy`, `gets`
+- Highlights vulnerable parameters and code lines for immediate exploit targeting.
+
+---
+
+## Phase 8: Concolic Execution & Symbion (`concolic`)
+
+Bypass complex anti-re or heavy branching checks by running concretely to a state and handing off to symbolic exploration:
+
+```bash
+npm run ctf -- concolic ./challenge.elf --symbolize-at 0x4011a0 --find 0x401250 --avoid 0x401270
+```
+
+- Supports `--gdb <host:port>` for live gdbserver concrete execution (Symbion).
+- Automatically degrades to symbolic execution if no gdb server is present.
+
+---
+
+## Phase 9: OLLVM Control Flow Unflattening (`unflatten`)
+
+De-obfuscate state-machine dispatchers (switch loops) created by OLLVM:
+
+```bash
+npm run ctf -- unflatten ./challenge.elf 0x401190 --dispatcher 0x4011c4 --state-off 0x3c
+```
+
+- Symbolically recovers true basic block transition edges.
+- Exports clean JSON (`cfg_recovered.json`) and Graphviz DOT (`cfg_recovered.dot`).
+
+---
+
+## Phase 10: Headless Ghidra Scripting (`gscript`)
+
+Execute arbitrary FlatProgramAPI Java or Jython scripts in headless Ghidra:
+
+```bash
+npm run ctf -- gscript ./challenge.dll FindCryptoRefs.java
+npm run ctf -- gscript ./challenge.bin DumpStrings.py
+```
+
+- Leverages throwaway projects with automatic `-deleteProject` cleanup.
+- Resolves bundled scripts from `scripts/lib/ghidra-scripts/` automatically.
+
+---
+
+## Phase 11: Windows Kernel Driver & IOCTL Analysis (`driver`)
+
+Audit Windows `.sys` kernel drivers and decode IOCTL codes:
+
+```bash
+# Decode any IOCTL hex code into DeviceType, Function, Method, and Access
+npm run ctf -- driver ioctl 0x222003
+
+# Automatically recover IRP MajorFunction dispatch table from DriverEntry
+npm run ctf -- driver ./vuln_driver.sys
+```
+
+---
+
+## Phase 12: WASM, eBPF & Firmware Depth (`wasm`, `ebpf`, `fw`)
+
+Analyze modern non-standard architectures:
+
+```bash
+# Inspect WebAssembly interfaces, imports, exports, and sections
+npm run ctf -- wasm ./module.wasm
+
+# Disassemble raw eBPF bytecode instructions via Capstone
+npm run ctf -- ebpf ./probe.bpf
+
+# Scan firmware images for kernel/filesystem regions
+npm run ctf -- fw ./firmware.bin
+```
+
+---
+
+## Phase 13: Pwn Scaffolding & ROP Chaining (`pwn`, `rop`)
+
+Rapid exploit prototyping and verification:
+
+```bash
+# Checksec on ELF or Windows PE binaries
+npm run ctf -- pwn checksec ./challenge.elf
+
+# Generate De Bruijn cyclic pattern or find crash offset
+npm run ctf -- pwn cyclic --length 128
+npm run ctf -- pwn cyclic --find 0x6161616c
+
+# Filter bad characters from shellcode sets
+npm run ctf -- pwn badchars --exclude "00 0a 0d 20"
+
+# Format string parameter leak sentinel payload
+npm run ctf -- pwn fmtstr --max 20
+
+# Synthesize ROP chain
+npm run ctf -- rop ./vuln.elf --call "system,0x601060"
+```
+
+---
+
+## Phase 14: Autonomous Solver Pipeline v2 (`auto-solve`)
+
+Single-command autonomous reverse engineering orchestrator:
+
+```bash
+npm run ctf -- auto-solve ./challenge.bin
+```
+
+**8-Phase Execution:**
+
+1. Per-section packing & entropy triage
+2. Trustworthy anti-analysis trap scan
+3. YARA crypto constant scan
+4. Validation candidate procedure detection
+5. Real BFS call graph construction
+6. Source-to-sink dataflow taint tracing
+7. Headless decompilation + Z3 constraint extraction & solve
+8. Concolic / symbolic fallback on thin constraints

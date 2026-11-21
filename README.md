@@ -55,23 +55,33 @@ chmod +x bootstrap.sh && ./bootstrap.sh
 
 Run commands via `npm run ctf -- <command> [arguments]`:
 
-| Command      | Arguments                        | Category    | Description                                                                                    |
-| :----------- | :------------------------------- | :---------- | :--------------------------------------------------------------------------------------------- |
-| `inspect`    | `<binary>`                       | Triage      | File format, architecture, section layout, entropy, and entrypoint.                            |
-| `detect`     | `<binary>`                       | Triage      | Calculates Shannon entropy and detects packers (UPX, VMProtect, Themida, ASPack, PyInstaller). |
-| `decompile`  | `<binary> <symbol\|addr>`        | Static      | Decompiles target function via Ghidra and outputs normalized C pseudocode.                     |
-| `disasm`     | `<binary> <symbol\|addr>`        | Static      | Dumps raw disassembly instructions for the specified address or symbol.                        |
-| `strings`    | `<binary> [query]`               | Search      | Searches string literals, symbols, and imports with optional text filtering.                   |
-| `xrefs`      | `<binary> <symbol\|addr>`        | Static      | Resolves incoming and outgoing cross-references for a symbol or address.                       |
-| `callgraph`  | `<binary> [func] [mermaid\|dot]` | Visual      | Renders procedure call relationships in Mermaid markdown or Graphviz DOT.                      |
-| `traps`      | `<binary>`                       | Recon       | Scans for anti-debug APIs, timing checks, and hardware trap instructions.                      |
-| `scan`       | `<binary> [--rules <file>]`      | Recon       | YARA scan for crypto constants (AES S-Boxes, Base64, hashes, flag formats).                    |
-| `template`   | `<binary> [func] [out.py]`       | Solver      | Generates a Z3 solver script; auto-extracts constraints if a function is supplied.             |
-| `emulate`    | `<binary> [options]`             | Solver      | Symbolic execution via `angr` (`--find`, `--avoid`, `--length`, `--prefix`).                   |
-| `hook`       | `<binary> <recipe>`              | Dynamic     | Injects pre-built Frida hooks: `strcmp`, `ptrace`, `debugger`, `crypto`, `malloc`.             |
-| `diff`       | `<binaryA> <binaryB>`            | Comparison  | Compares two binaries and lists modified, newly added, or removed procedures.                  |
-| `auto-solve` | `<binary>`                       | Pipeline    | Autonomous 6-phase chain to triage, decompile, extract constraints, and solve.                 |
-| `doctor`     |                                  | Diagnostics | Verifies Ghidra, Java, JADX, native authority, and agent registrations.                        |
+| Command      | Arguments                                | Category      | Description                                                                                                 |
+| :----------- | :--------------------------------------- | :------------ | :---------------------------------------------------------------------------------------------------------- |
+| `inspect`    | `<binary>`                               | Triage        | File format, architecture, section layout, entropy, and entrypoint.                                         |
+| `detect`     | `<binary>`                               | Triage        | Per-section Shannon entropy and packer signatures (UPX, VMProtect, Themida, ASPack, PyInstaller).           |
+| `decompile`  | `<binary> <symbol\|addr>`                | Static        | Decompiles target function via Ghidra and outputs normalized C pseudocode.                                  |
+| `disasm`     | `<binary> <symbol\|addr>`                | Static        | Dumps raw disassembly instructions for the specified address or symbol.                                     |
+| `strings`    | `<binary> [query]`                       | Search        | Searches string literals, symbols, and imports with optional text filtering.                                |
+| `xrefs`      | `<binary> <symbol\|addr>`                | Static        | Resolves incoming and outgoing cross-references for a symbol or address.                                    |
+| `callgraph`  | `<binary> [func] [mermaid\|dot] [depth]` | Visual        | Truthful BFS callee traversal rendered in Mermaid markdown or Graphviz DOT.                                 |
+| `taint`      | `<binary> [func]`                        | Static        | Intra/inter-procedural dataflow taint tracking from input sources to sinks.                                 |
+| `pwn`        | `<subcmd> [args]`                        | Exploitation  | Checksec (ELF/PE), De Bruijn cyclic generator/offset, badchars, fmtstr helper.                              |
+| `rop`        | `<binary> [--call <func,args>]`          | Exploitation  | ROP gadget identification and automatic return-oriented chain synthesis.                                    |
+| `concolic`   | `<binary> [options]`                     | Solver        | Symbion concrete-to-symbolic execution via gdbserver or standalone angr.                                    |
+| `unflatten`  | `<binary> <func> [options]`              | Deobfuscation | OLLVM control flow dispatcher state-variable recovery and CFG unflattening.                                 |
+| `gscript`    | `<binary> <script> [args]`               | Scripting     | Headless FlatProgramAPI script runner for custom Ghidra Java/Python scripts.                                |
+| `driver`     | `<sys> \| ioctl <0xcode>`                | Kernel        | Windows kernel driver MajorFunction table recovery and IOCTL decoder.                                       |
+| `wasm`       | `<module.wasm>`                          | Multi-arch    | WebAssembly module analysis, section inventory, and export/import checks.                                   |
+| `fw`         | `<firmware.bin>`                         | Firmware      | Firmware header inspection and partition candidate identification.                                          |
+| `ebpf`       | `<bytecode.bin>`                         | Kernel        | Raw eBPF bytecode disassembler via Capstone.                                                                |
+| `traps`      | `<binary>`                               | Recon         | Anti-debug APIs, timing probes, and hardware trap instructions (de-noised).                                 |
+| `scan`       | `<binary> [--rules <file>]`              | Recon         | YARA scan for crypto constants (AES S-Boxes, Base64, hashes, flag formats).                                 |
+| `template`   | `<binary> [func] [out.py]`               | Solver        | Generates a Z3 solver script; auto-extracts constraints if a function is supplied.                          |
+| `emulate`    | `<binary> [options]`                     | Solver        | Symbolic execution via `angr` (`--find`, `--avoid`, `--length`, `--prefix`).                                |
+| `hook`       | `<binary> <recipe>`                      | Dynamic       | Injects pre-built Frida hooks: `strcmp`, `ptrace`, `debugger`, `crypto`, `malloc`.                          |
+| `diff`       | `<binaryA> <binaryB> [func]`             | Comparison    | Compares binary procedures, unique symbols, and decompiled pseudocode.                                      |
+| `auto-solve` | `<binary>`                               | Pipeline      | Autonomous 8-phase chain (triage -> traps -> crypto -> candidate -> callgraph -> taint -> SMT -> concolic). |
+| `doctor`     |                                          | Diagnostics   | Verifies Ghidra, Java, JADX, angr, z3, pwntools, yara, capstone, unicorn, and upx.                          |
 
 ---
 
