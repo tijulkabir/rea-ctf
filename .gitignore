@@ -77,3 +77,20 @@ Thumbs.db
 website/_site/
 # Temporary translation output prepared before replacing the complete site.
 website/.i18n-*/
+
+# Local reversing targets and user binaries
+/decompilers/**/*.exe
+/decompilers/**/*.dll
+/decompilers/**/*.sys
+/decompilers/**/*.db
+/decompilers/**/$*
+/decompilers/**/platforms/
+/decompilers/**/plugins/
+/decompilers/**/copyrights/
+/decompilers/**/driver/
+/decompilers/**/iconengines/
+/decompilers/**/imageformats/
+/decompilers/**/lang/
+/decompilers/**/glasswire/
+/decompilers/**/glasswire_files/
+/decompilers/**/glasswire-*.exe
