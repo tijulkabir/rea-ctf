@@ -86,6 +86,37 @@ def cmd_fmtstr(a):
     print("[*] Suggested payload:", payload)
     return 0
 
+def cmd_rop(a):
+    is_pe = False
+    try:
+        with open(a.binary, "rb") as f:
+            if f.read(2) == b"MZ":
+                is_pe = True
+    except Exception as ex:
+        print(f"[-] Cannot read binary: {ex}", file=sys.stderr)
+        return 1
+
+    from pwn import ROP, ELF
+    if is_pe:
+        print("[-] pwntools ROP builder requires ELF targets. For PE binaries, use ropgadget.", file=sys.stderr)
+        return 1
+
+    e = ELF(a.binary, checksec=False)
+    rop = ROP(e)
+    if a.call:
+        parts = a.call.split(",")
+        name = parts[0]
+        argv = [int(x, 0) for x in parts[1:]]
+        rop.call(name, argv)
+    else:
+        try:
+            rop.ret2win()
+        except Exception:
+            pass
+    print(rop.dump())
+    print(f"[+] chain length: {len(bytes(rop))} bytes")
+    return 0
+
 def main():
     p = argparse.ArgumentParser("pwn-kit")
     sub = p.add_subparsers(dest="sub", required=True)
@@ -108,6 +139,11 @@ def main():
     f = sub.add_parser("fmtstr")
     f.add_argument("--max", type=int, default=20)
     f.set_defaults(fn=cmd_fmtstr)
+
+    r = sub.add_parser("rop")
+    r.add_argument("binary")
+    r.add_argument("--call", default=None)
+    r.set_defaults(fn=cmd_rop)
 
     a = p.parse_args()
     sys.exit(a.fn(a))

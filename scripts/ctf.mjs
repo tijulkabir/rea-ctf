@@ -22,8 +22,11 @@ import { ANTI_RE_PATTERNS } from "./lib/anti-re-patterns.mjs";
 import { renderCallGraph } from "./lib/callgraph-render.mjs";
 import { buildCallGraph } from "./lib/callgraph-build.mjs";
 import { runAutoSolve } from "./lib/auto-solve-pipeline.mjs";
-import { resolvePython } from "./lib/proc-env.mjs";
+import { resolvePython, pythonHasModule } from "./lib/proc-env.mjs";
 import { doctorCtf } from "./lib/doctor-ctf.mjs";
+import { traceTaint } from "./lib/taint-tracker.mjs";
+import { runGhidraScript } from "./lib/ghidra-script-runner.mjs";
+import { decodeIoctl, IRP_MJ } from "./lib/driver-analyzer.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -100,15 +103,24 @@ Core Reversing Commands:
 
 Combat & Solving Moves:
   pwn        <subcmd> [args]         Pwn kit: checksec, cyclic, badchars, fmtstr
+  rop        <binary> [opts]         ROP gadget finding & chain generator (--call)
+  taint      <binary> [func=main]    Source-to-sink dataflow taint tracking
+  concolic   <binary> [options]      Concolic Symbion solver (--find, --symbolize-at, --gdb)
+  unflatten  <binary> <func> [opts]  OLLVM control-flow dispatcher unflattener
+  gscript    <binary> <script>       Headless Ghidra FlatProgramAPI script runner
+  driver     <sys> | ioctl <0xcode>  Windows kernel driver & IOCTL dispatch analyzer
+  wasm       <module.wasm>           WASM inspection and interface comparison
+  fw         <firmware.bin>          Firmware header and region analyzer
+  ebpf       <bytecode.bin>          eBPF bytecode disassembler
   detect     <binary>                Detect packing (UPX/VMProtect/Themida), entropy & anomalies
-  diff       <binA> <binB>           Binary comparison (procedure diff & modifications)
+  diff       <binA> <binB> [func]    Binary comparison (pseudocode diff & modifications)
   template   <binary> [func] [out]   Smart solver generator (auto-extracts Z3 constraints)
   emulate    <binary> [options]      angr symbolic execution (--find, --avoid, --length)
   traps      <binary>                Scan for anti-debug (ptrace, IsDebuggerPresent, timing)
   hook       <binary> <recipe>       Inject pre-built Frida hooks (strcmp, ptrace, crypto, malloc)
   callgraph  <binary> <func> [fmt]   Render procedure call graph (mermaid | dot)
   scan       <binary> [--rules yar]  Scan for crypto constants (AES, Base64, MD5, SHA-256)
-  auto-solve <binary>                Autonomous pipeline (detect -> inspect -> decompile -> solve)
+  auto-solve <binary>                Autonomous pipeline (triage -> callgraph -> taint -> SMT)
   doctor                             Verify Ghidra, Java, JADX, and engine health
 
 Examples:
@@ -757,6 +769,234 @@ switch (command) {
       rest[0] = t;
     }
     const proc = spawn(py.cmd, [...py.args, kit, sub, ...rest], {
+      stdio: "inherit",
+      env: process.env,
+    });
+    proc.on("exit", (c) => process.exit(c ?? 0));
+    break;
+  }
+
+  case "taint": {
+    const target = resolveTarget(args[1]);
+    const root = args[2] || "main";
+    if (!target) {
+      console.error("Usage: npm run ctf -- taint <binary> [func=main]");
+      process.exit(1);
+    }
+    console.log(`[*] Source->sink taint from '${root}' (depth 2)...`);
+    const res = traceTaint(packageRoot, target, root);
+    if (!res.length) {
+      console.log("[+] No source-to-sink flow found in scanned functions.");
+      break;
+    }
+    for (const { fn, findings } of res) {
+      for (const f of findings) {
+        console.log(
+          `[!] ${fn}: tainted '${f.var}' reaches ${f.sink}()  >> ${f.line}`,
+        );
+      }
+    }
+    console.log(
+      `[+] ${res.reduce((n, r) => n + r.findings.length, 0)} tainted sink(s). Prioritize these for exploitation/fuzzing.`,
+    );
+    break;
+  }
+
+  case "rop": {
+    const target = resolveTarget(args[1]);
+    if (!target) {
+      console.error(
+        "Usage: npm run ctf -- rop <binary> [--call func,arg1,...]",
+      );
+      process.exit(1);
+    }
+    const py = resolvePython();
+    if (!py || !pythonHasModule(py, "pwn")) {
+      console.error("[-] pwntools unavailable.");
+      process.exit(3);
+    }
+    const kit = join(packageRoot, "scripts", "lib", "pwn-kit.py");
+    const proc = spawn(
+      py.cmd,
+      [...py.args, kit, "rop", target, ...args.slice(2)],
+      {
+        stdio: "inherit",
+        env: process.env,
+      },
+    );
+    proc.on("exit", (c) => process.exit(c ?? 0));
+    break;
+  }
+
+  case "concolic": {
+    const target = resolveTarget(args[1]);
+    if (!target) {
+      console.error(
+        "Usage: npm run ctf -- concolic <binary> --find <0xaddr> --symbolize-at <0xaddr> [--gdb host:port] [--avoid a,b]",
+      );
+      process.exit(1);
+    }
+    const py = resolvePython();
+    if (!py || !pythonHasModule(py, "angr")) {
+      console.error("[-] angr unavailable.");
+      process.exit(3);
+    }
+    const script = join(packageRoot, "scripts", "lib", "concolic-solve.py");
+    const proc = spawn(py.cmd, [...py.args, script, target, ...args.slice(2)], {
+      stdio: "inherit",
+      env: process.env,
+    });
+    proc.on("exit", (c) => process.exit(c ?? 0));
+    break;
+  }
+
+  case "unflatten": {
+    const target = resolveTarget(args[1]);
+    const fn = args[2];
+    if (!target || !fn) {
+      console.error(
+        "Usage: npm run ctf -- unflatten <binary> <func_0xaddr> --dispatcher <0xaddr> [--state-off 0x3c]",
+      );
+      process.exit(1);
+    }
+    const py = resolvePython();
+    if (!py || !pythonHasModule(py, "angr")) {
+      console.error("[-] angr unavailable.");
+      process.exit(3);
+    }
+    const script = join(packageRoot, "scripts", "lib", "deflatten.py");
+    const proc = spawn(
+      py.cmd,
+      [...py.args, script, target, fn, ...args.slice(3)],
+      {
+        stdio: "inherit",
+        env: process.env,
+      },
+    );
+    proc.on("exit", (c) => process.exit(c ?? 0));
+    break;
+  }
+
+  case "gscript": {
+    const target = resolveTarget(args[1]);
+    let script = args[2];
+    if (!target || !script) {
+      console.error(
+        "Usage: npm run ctf -- gscript <binary> <Script.java|.py> [script-args...]",
+      );
+      process.exit(1);
+    }
+    if (!existsSync(script)) {
+      const bundled = join(
+        packageRoot,
+        "scripts",
+        "lib",
+        "ghidra-scripts",
+        script,
+      );
+      if (existsSync(bundled)) script = bundled;
+    }
+    try {
+      const proc = runGhidraScript(
+        target,
+        resolve(process.env.INIT_CWD || process.cwd(), script),
+        args.slice(3),
+      );
+      proc.on("exit", (c) => process.exit(c ?? 0));
+    } catch (e) {
+      console.error(`[-] ${e.message}`);
+      process.exit(4);
+    }
+    break;
+  }
+
+  case "driver": {
+    const sub = args[1];
+    if (sub === "ioctl") {
+      const code = args[2];
+      if (!code) {
+        console.error("Usage: npm run ctf -- driver ioctl <0xcode>");
+        process.exit(1);
+      }
+      const dec = decodeIoctl(code);
+      console.log(`==== IOCTL ${dec.raw} ====`);
+      for (const [k, v] of Object.entries(dec)) {
+        console.log(`  ${k.padEnd(11)}: ${v}`);
+      }
+      break;
+    }
+    const target = resolveTarget(args[1]);
+    if (!target) {
+      console.error(
+        "Usage: npm run ctf -- driver <driver.sys> | driver ioctl <0xcode>",
+      );
+      process.exit(1);
+    }
+    console.log(
+      `[*] Recovering IRP MajorFunction dispatch table via Ghidra headless...`,
+    );
+    try {
+      const proc = runGhidraScript(
+        target,
+        join(
+          packageRoot,
+          "scripts",
+          "lib",
+          "ghidra-scripts",
+          "IoctlDispatch.java",
+        ),
+      );
+      proc.on("exit", (c) => process.exit(c ?? 0));
+    } catch (e) {
+      console.error(`[-] ${e.message}`);
+      process.exit(4);
+    }
+    break;
+  }
+
+  case "wasm": {
+    const target = resolveTarget(args[1]);
+    if (!target) {
+      console.error("Usage: npm run ctf -- wasm <module.wasm>");
+      process.exit(1);
+    }
+    runReaCommand([
+      "inspect-wasm-artifact",
+      target,
+      "--filter-output",
+      "normalized_result",
+    ]);
+    break;
+  }
+
+  case "fw": {
+    const target = resolveTarget(args[1]);
+    if (!target) {
+      console.error("Usage: npm run ctf -- fw <firmware.bin>");
+      process.exit(1);
+    }
+    runReaCommand([
+      "inspect-firmware-regions",
+      target,
+      "--filter-output",
+      "normalized_result",
+    ]);
+    break;
+  }
+
+  case "ebpf": {
+    const target = resolveTarget(args[1]);
+    if (!target) {
+      console.error("Usage: npm run ctf -- ebpf <bytecode.bin> [--offset 0]");
+      process.exit(1);
+    }
+    const py = resolvePython();
+    if (!py || !pythonHasModule(py, "capstone")) {
+      console.error("[-] capstone unavailable.");
+      process.exit(3);
+    }
+    const s = join(packageRoot, "scripts", "lib", "ebpf-disasm.py");
+    const proc = spawn(py.cmd, [...py.args, s, target, ...args.slice(2)], {
       stdio: "inherit",
       env: process.env,
     });
