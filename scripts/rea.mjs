@@ -28,7 +28,10 @@ for (const envDir of [packageRoot, process.cwd()]) {
         if (match) {
           const key = match[1];
           let val = (match[2] || "").trim();
-          if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          if (
+            (val.startsWith('"') && val.endsWith('"')) ||
+            (val.startsWith("'") && val.endsWith("'"))
+          ) {
             val = val.slice(1, -1);
           }
           if (process.env[key] === undefined && val.length > 0) {
@@ -43,7 +46,11 @@ for (const envDir of [packageRoot, process.cwd()]) {
 // Auto-discover Ghidra if GHIDRA_INSTALL_DIR is not set or invalid
 const isGhidraValid = (dir) => {
   try {
-    return Boolean(dir && existsSync(dir) && existsSync(join(dir, "Ghidra", "application.properties")));
+    return Boolean(
+      dir &&
+      existsSync(dir) &&
+      existsSync(join(dir, "Ghidra", "application.properties")),
+    );
   } catch {
     return false;
   }

@@ -27,6 +27,7 @@ import { doctorCtf } from "./lib/doctor-ctf.mjs";
 import { traceTaint } from "./lib/taint-tracker.mjs";
 import { runGhidraScript } from "./lib/ghidra-script-runner.mjs";
 import { decodeIoctl, IRP_MJ } from "./lib/driver-analyzer.mjs";
+import { parseSections, detectBinaryFormat } from "./lib/binary-sections.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -167,44 +168,6 @@ function runReaCommandSync(cmdArgs) {
   });
 }
 
-function parseSections(stdout, buffer) {
-  try {
-    const j = JSON.parse(stdout);
-    const secs = j?.sections ?? j?.normalized_result?.sections ?? [];
-    const res = secs
-      .map((s) => ({
-        name: String(s.name ?? s.sectionName ?? "?"),
-        fileOffset: Number(s.fileOffset ?? s.offset ?? s.file_offset ?? 0),
-        fileSize: Number(s.fileSize ?? s.size ?? s.file_size ?? 0),
-      }))
-      .filter((s) => s.fileSize > 0);
-    if (res.length > 0) return res;
-  } catch {}
-
-  if (buffer && buffer.length > 0x40 && buffer.readUInt16LE(0) === 0x5a4d) {
-    try {
-      const peOff = buffer.readUInt32LE(0x3c);
-      if (buffer.toString("utf8", peOff, peOff + 4) === "PE\0\0") {
-        const numSec = buffer.readUInt16LE(peOff + 6);
-        const optHdrSize = buffer.readUInt16LE(peOff + 20);
-        let secOff = peOff + 24 + optHdrSize;
-        const sections = [];
-        for (let i = 0; i < numSec && secOff + 40 <= buffer.length; i++) {
-          const name = buffer
-            .toString("utf8", secOff, secOff + 8)
-            .replace(/\0+$/, "");
-          const fileSize = buffer.readUInt32LE(secOff + 16);
-          const fileOffset = buffer.readUInt32LE(secOff + 20);
-          if (fileSize > 0) sections.push({ name, fileOffset, fileSize });
-          secOff += 40;
-        }
-        if (sections.length > 0) return sections;
-      }
-    } catch {}
-  }
-  return [];
-}
-
 function generateSolveTemplate(
   binaryPath,
   targetFunc,
@@ -214,6 +177,11 @@ function generateSolveTemplate(
   const targetAbs = resolve(callerCwd, binaryPath);
   const targetBase = basename(targetAbs);
   const outAbs = resolve(callerCwd, outputPath);
+
+  if (!existsSync(targetAbs)) {
+    console.error(`[-] Target binary not found: ${targetAbs}`);
+    process.exit(1);
+  }
 
   let extractedCode = "";
   let flagLen = 32;
@@ -245,8 +213,14 @@ function generateSolveTemplate(
         `[+] Auto-extracted ${result.constraints.length} constraint(s). Estimated flag length: ${flagLen}`,
       );
       extractedCode = result.constraints
-        .map((c) => `    # ${c.comment}\n    ${c.code}`)
-        .join("\n");
+        .map((c) => {
+          const indentedCode = c.code
+            .split("\n")
+            .map((line) => (line.startsWith("    ") ? line : `    ${line}`))
+            .join("\n");
+          return `    # ${c.comment}\n${indentedCode}`;
+        })
+        .join("\n\n");
     }
   }
 
@@ -569,9 +543,16 @@ switch (command) {
       );
     } else {
       console.log(`\n[!] Total traps detected: ${trapsFound}`);
-      console.log(
-        `[+] Suggested bypass: Use Frida hooks via 'npm run ctf -- hook <binary> <recipe>'`,
-      );
+      const { isDll } = detectBinaryFormat(fileBytes, target);
+      if (isDll) {
+        console.log(
+          `[+] Suggested bypass: Target is a dynamic library (DLL). Attach Frida to host process loading this library or invoke via rundll32.`,
+        );
+      } else {
+        console.log(
+          `[+] Suggested bypass: Use Frida hooks via 'npm run ctf -- hook <binary> <recipe>'`,
+        );
+      }
     }
     console.log(
       `============================================================\n`,
@@ -586,6 +567,24 @@ switch (command) {
       console.error("Usage: npm run ctf -- hook <binary> [recipe]");
       console.error(
         "Available recipes: strcmp, ptrace, debugger, crypto, malloc",
+      );
+      process.exit(1);
+    }
+
+    const fileBuf = existsSync(target) ? readFileSync(target) : null;
+    const { isDll } = detectBinaryFormat(fileBuf, target);
+    if (isDll) {
+      console.error(
+        `[-] Cannot spawn '${basename(target)}' directly: target is a dynamic library (DLL / shared object).`,
+      );
+      console.error(
+        `[*] For libraries, inject via an active host process or rundll32:`,
+      );
+      console.error(
+        `    rundll32 mode:   npm run ctf -- hook rundll32.exe ${recipe} -- "${target},DllMain"`,
+      );
+      console.error(
+        `    attach to PID:   npx rea instrument-with-frida attach <PID> --script-file <path>`,
       );
       process.exit(1);
     }
@@ -726,7 +725,20 @@ switch (command) {
   }
 
   case "template": {
-    const target = args[1] || "target.exe";
+    if (!args[1] || args[1] === "--help" || args[1] === "-h") {
+      console.error(
+        "Usage: npm run ctf -- template <binary> [func] [output_solve.py]",
+      );
+      console.error(
+        "Example: npm run ctf -- template ./challenge.exe validate_flag solve.py",
+      );
+      process.exit(1);
+    }
+    const target = resolveTarget(args[1]);
+    if (!target) {
+      console.error(`[-] Target binary not found: ${args[1]}`);
+      process.exit(1);
+    }
     const funcOrOut = args[2];
     const out =
       args[3] ||

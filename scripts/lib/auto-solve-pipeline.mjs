@@ -19,44 +19,7 @@ import { ANTI_RE_PATTERNS } from "./anti-re-patterns.mjs";
 import { resolvePython } from "./proc-env.mjs";
 import { buildCallGraph } from "./callgraph-build.mjs";
 import { traceTaint } from "./taint-tracker.mjs";
-
-function parseSections(stdout, buffer) {
-  try {
-    const j = JSON.parse(stdout);
-    const secs = j?.sections ?? j?.normalized_result?.sections ?? [];
-    const res = secs
-      .map((s) => ({
-        name: String(s.name ?? s.sectionName ?? "?"),
-        fileOffset: Number(s.fileOffset ?? s.offset ?? s.file_offset ?? 0),
-        fileSize: Number(s.fileSize ?? s.size ?? s.file_size ?? 0),
-      }))
-      .filter((s) => s.fileSize > 0);
-    if (res.length > 0) return res;
-  } catch {}
-
-  if (buffer && buffer.length > 0x40 && buffer.readUInt16LE(0) === 0x5a4d) {
-    try {
-      const peOff = buffer.readUInt32LE(0x3c);
-      if (buffer.toString("utf8", peOff, peOff + 4) === "PE\0\0") {
-        const numSec = buffer.readUInt16LE(peOff + 6);
-        const optHdrSize = buffer.readUInt16LE(peOff + 20);
-        let secOff = peOff + 24 + optHdrSize;
-        const sections = [];
-        for (let i = 0; i < numSec && secOff + 40 <= buffer.length; i++) {
-          const name = buffer
-            .toString("utf8", secOff, secOff + 8)
-            .replace(/\0+$/, "");
-          const fileSize = buffer.readUInt32LE(secOff + 16);
-          const fileOffset = buffer.readUInt32LE(secOff + 20);
-          if (fileSize > 0) sections.push({ name, fileOffset, fileSize });
-          secOff += 40;
-        }
-        if (sections.length > 0) return sections;
-      }
-    } catch {}
-  }
-  return [];
-}
+import { parseSections } from "./binary-sections.mjs";
 
 export function runAutoSolve(targetPath, packageRoot) {
   const binaryName = basename(targetPath);
