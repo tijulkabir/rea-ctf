@@ -10,6 +10,7 @@ import { spawnSync } from "node:child_process";
 import { extractConstraints } from "./constraint-extractor.mjs";
 import { PACKER_SIGNATURES, calculateEntropy } from "./packer-signatures.mjs";
 import { ANTI_RE_PATTERNS } from "./anti-re-patterns.mjs";
+import { resolvePython } from "./proc-env.mjs";
 
 export function runAutoSolve(targetPath, packageRoot) {
   const binaryName = basename(targetPath);
@@ -72,19 +73,24 @@ export function runAutoSolve(targetPath, packageRoot) {
   // [3/6] YARA CRYPTO & CONSTANT SCAN
   console.log("\n[*] [3/6] Scanning cryptographic constants...");
   const yaraScript = join(packageRoot, "scripts", "lib", "yara-scan.py");
-  const yaraProc = spawnSync("python", [yaraScript, targetPath], {
-    encoding: "utf8",
-  });
-  if (yaraProc.stdout) {
-    const lines = yaraProc.stdout
-      .split("\n")
-      .filter((l) => l.startsWith("[+]"));
-    for (const l of lines) {
-      console.log(`    ${l}`);
+  const py = resolvePython();
+  if (py) {
+    const yaraProc = spawnSync(py.cmd, [...py.args, yaraScript, targetPath], {
+      encoding: "utf8",
+    });
+    if (yaraProc.stdout) {
+      const lines = yaraProc.stdout
+        .split("\n")
+        .filter((l) => l.startsWith("[+]"));
+      for (const l of lines) {
+        console.log(`    ${l}`);
+      }
+      if (lines.length === 0) {
+        console.log("    [-] No standard crypto tables detected.");
+      }
     }
-    if (lines.length === 0) {
-      console.log("    [-] No standard crypto tables detected.");
-    }
+  } else {
+    console.log("    [-] Python 3 not found; skipping crypto YARA scan.");
   }
 
   // [4/6] LOCATING VALIDATION FUNCTION
@@ -186,8 +192,14 @@ export function runAutoSolve(targetPath, packageRoot) {
 
     if (extraction.constraints.length > 0) {
       console.log("\n[*] Executing Z3 solver...");
-      const z3Proc = spawnSync("python", [solverPath], { encoding: "utf8" });
-      console.log(z3Proc.stdout || z3Proc.stderr);
+      if (py) {
+        const z3Proc = spawnSync(py.cmd, [...py.args, solverPath], {
+          encoding: "utf8",
+        });
+        console.log(z3Proc.stdout || z3Proc.stderr);
+      } else {
+        console.log("    [-] Python 3 not found; run solver manually.");
+      }
     } else {
       console.log(
         "    [*] Zero explicit algebraic constraints. If branching logic is complex, use angr:",

@@ -85,13 +85,26 @@ export const ANTI_RE_PATTERNS = {
       name: "rdtsc",
       pattern: "0f31",
       desc: "Read Time-Stamp Counter (timing probe)",
+      rawFileSafe: true,
     },
     {
       name: "cpuid",
       pattern: "0fa2",
-      desc: "CPU Identification (hypervisor / VM detection)",
+      desc: "CPUID (hypervisor / VM detection)",
+      rawFileSafe: true,
     },
-    { name: "int 3", pattern: "cc", desc: "Breakpoint instruction" },
-    { name: "int 2d", pattern: "cd2d", desc: "Kernel debugger interrupt" },
+    {
+      name: "int 2d",
+      pattern: "cd2d",
+      desc: "Kernel debugger interrupt",
+      rawFileSafe: true,
+    },
+    // int 3 (0xCC) intentionally excluded from raw-file scan: it is ubiquitous padding between functions in PE/ELF.
+    {
+      name: "int 3 (in-code)",
+      pattern: "cc",
+      desc: "Breakpoint instruction (only meaningful inside analyzed code)",
+      rawFileSafe: false,
+    },
   ],
 };

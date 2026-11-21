@@ -69,17 +69,48 @@ export const PACKER_SIGNATURES = [
  */
 export function calculateEntropy(buffer) {
   if (!buffer || buffer.length === 0) return 0;
+  return entropyOfSlice(buffer, 0, buffer.length);
+}
+
+/**
+ * Shannon entropy over an explicit byte slice [start, end).
+ * @param {Buffer} buffer
+ * @param {number} start
+ * @param {number} end
+ * @returns {number} entropy between 0.0 and 8.0
+ */
+export function entropyOfSlice(buffer, start, end) {
+  const s = Math.max(0, start),
+    e = Math.min(buffer.length, end);
+  if (e <= s) return 0;
   const freqs = new Uint32Array(256);
-  for (let i = 0; i < buffer.length; i++) {
-    freqs[buffer[i]]++;
-  }
-  let entropy = 0;
-  const len = buffer.length;
+  for (let i = s; i < e; i++) freqs[buffer[i]]++;
+  let h = 0;
+  const len = e - s;
   for (let i = 0; i < 256; i++) {
-    if (freqs[i] > 0) {
+    if (freqs[i]) {
       const p = freqs[i] / len;
-      entropy -= p * Math.log2(p);
+      h -= p * Math.log2(p);
     }
   }
-  return Number(entropy.toFixed(3));
+  return Number(h.toFixed(3));
+}
+
+/**
+ * Match packers by section names.
+ * @param {string[]} sectionNames
+ * @returns {{sig: object, section: string}[]}
+ */
+export function detectPackersBySection(sectionNames) {
+  const hits = [];
+  const lower = sectionNames.map((n) => n.toLowerCase());
+  for (const sig of PACKER_SIGNATURES) {
+    for (const s of sig.sections || []) {
+      if (lower.includes(s.toLowerCase())) {
+        hits.push({ sig, section: s });
+        break;
+      }
+    }
+  }
+  return hits;
 }

@@ -14,11 +14,16 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   PACKER_SIGNATURES,
   calculateEntropy,
+  entropyOfSlice,
+  detectPackersBySection,
 } from "./lib/packer-signatures.mjs";
 import { extractConstraints } from "./lib/constraint-extractor.mjs";
 import { ANTI_RE_PATTERNS } from "./lib/anti-re-patterns.mjs";
 import { renderCallGraph } from "./lib/callgraph-render.mjs";
+import { buildCallGraph } from "./lib/callgraph-build.mjs";
 import { runAutoSolve } from "./lib/auto-solve-pipeline.mjs";
+import { resolvePython } from "./lib/proc-env.mjs";
+import { doctorCtf } from "./lib/doctor-ctf.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -139,6 +144,52 @@ function runReaCommand(cmdArgs) {
   child.on("exit", (code) => {
     process.exit(code ?? 0);
   });
+}
+
+function runReaCommandSync(cmdArgs) {
+  const reaScript = join(packageRoot, "scripts", "rea.mjs");
+  return spawnSync(process.execPath, [reaScript, ...cmdArgs], {
+    stdio: "inherit",
+    env: process.env,
+  });
+}
+
+function parseSections(stdout, buffer) {
+  try {
+    const j = JSON.parse(stdout);
+    const secs = j?.sections ?? j?.normalized_result?.sections ?? [];
+    const res = secs
+      .map((s) => ({
+        name: String(s.name ?? s.sectionName ?? "?"),
+        fileOffset: Number(s.fileOffset ?? s.offset ?? s.file_offset ?? 0),
+        fileSize: Number(s.fileSize ?? s.size ?? s.file_size ?? 0),
+      }))
+      .filter((s) => s.fileSize > 0);
+    if (res.length > 0) return res;
+  } catch {}
+
+  if (buffer && buffer.length > 0x40 && buffer.readUInt16LE(0) === 0x5a4d) {
+    try {
+      const peOff = buffer.readUInt32LE(0x3c);
+      if (buffer.toString("utf8", peOff, peOff + 4) === "PE\0\0") {
+        const numSec = buffer.readUInt16LE(peOff + 6);
+        const optHdrSize = buffer.readUInt16LE(peOff + 20);
+        let secOff = peOff + 24 + optHdrSize;
+        const sections = [];
+        for (let i = 0; i < numSec && secOff + 40 <= buffer.length; i++) {
+          const name = buffer
+            .toString("utf8", secOff, secOff + 8)
+            .replace(/\0+$/, "");
+          const fileSize = buffer.readUInt32LE(secOff + 16);
+          const fileOffset = buffer.readUInt32LE(secOff + 20);
+          if (fileSize > 0) sections.push({ name, fileOffset, fileSize });
+          secOff += 40;
+        }
+        if (sections.length > 0) return sections;
+      }
+    } catch {}
+  }
+  return [];
 }
 
 function generateSolveTemplate(
@@ -291,52 +342,59 @@ switch (command) {
       process.exit(1);
     }
     const bytes = readFileSync(target);
-    const entropy = calculateEntropy(bytes);
-    console.log(
-      `\n============================================================`,
+    const reaScript = join(packageRoot, "scripts", "rea.mjs");
+    const layout = spawnSync(
+      process.execPath,
+      [
+        reaScript,
+        "inspect-binary-layout",
+        target,
+        "--filter-output",
+        "normalized_result",
+      ],
+      { encoding: "utf8", env: process.env, maxBuffer: 64 * 1024 * 1024 },
     );
-    console.log(`  PACKING & ENTROPY DETECTION: ${basename(target)}`);
-    console.log(`============================================================`);
-    console.log(`[*] File size: ${bytes.length} bytes`);
-    console.log(`[*] Shannon Entropy: ${entropy} / 8.0`);
 
-    const matches = [];
-    for (const sig of PACKER_SIGNATURES) {
-      if (sig.magicHex) {
-        const needle = Buffer.from(sig.magicHex, "hex");
-        if (bytes.indexOf(needle) !== -1) {
-          matches.push(sig);
-        }
-      }
-    }
+    const sections = parseSections(layout.stdout || "", bytes);
+    console.log(`\n==== PACKING & ENTROPY: ${basename(target)} ====`);
+    console.log(
+      `[*] File size: ${bytes.length} bytes | Whole-file entropy: ${calculateEntropy(bytes)}`,
+    );
 
-    if (matches.length > 0) {
-      console.log(`\n[!] PACKER SIGNATURE MATCH(ES):`);
-      for (const m of matches) {
-        console.log(`    - ${m.name}`);
-        console.log(`      Remediation: ${m.remediation}`);
-      }
-    } else if (entropy > 7.1) {
-      console.log(`\n[!] HIGH ENTROPY DETECTED (${entropy} > 7.1)`);
-      console.log(
-        `    Binary code or sections appear compressed, encrypted, or packed.`,
+    let suspicious = 0;
+    for (const sec of sections) {
+      const h = entropyOfSlice(
+        bytes,
+        sec.fileOffset,
+        sec.fileOffset + sec.fileSize,
       );
-    } else {
+      const flag = h > 7.0 ? "  <-- HIGH (packed/encrypted)" : "";
+      if (h > 7.0 && sec.fileSize > 512) suspicious++;
       console.log(
-        `\n[+] Entropy within normal range (< 7.1). Binary appears unpacked.`,
+        `    ${sec.name.padEnd(12)} off=0x${sec.fileOffset.toString(16)} size=${sec.fileSize} H=${h}${flag}`,
       );
     }
-    console.log(
-      `============================================================\n`,
-    );
+    const nameHits = detectPackersBySection(sections.map((s) => s.name));
+    for (const { sig, section } of nameHits) {
+      console.log(
+        `[!] PACKER by section '${section}': ${sig.name}\n    ${sig.remediation}`,
+      );
+    }
+    if (!nameHits.length && !suspicious) {
+      console.log(`[+] No packer sections or high-entropy regions detected.`);
+    }
+    console.log(`====\n`);
     break;
   }
 
   case "diff": {
     const targetA = resolveTarget(args[1]);
     const targetB = resolveTarget(args[2]);
+    const funcOrAddr = args[3];
     if (!targetA || !targetB) {
-      console.error("Usage: npm run ctf -- diff <binaryA> <binaryB>");
+      console.error(
+        "Usage: npm run ctf -- diff <binaryA> <binaryB> [function_or_addr]",
+      );
       process.exit(1);
     }
     console.log(`\n[*] Comparing binaries:`);
@@ -350,6 +408,60 @@ switch (command) {
     );
 
     const reaScript = join(packageRoot, "scripts", "rea.mjs");
+
+    if (funcOrAddr) {
+      console.log(`\n[*] Decompiling and diffing function '${funcOrAddr}'...`);
+      const decompA = spawnSync(
+        process.execPath,
+        [
+          reaScript,
+          "decompile",
+          targetA,
+          funcOrAddr,
+          "--filter-output",
+          "normalized_result",
+        ],
+        { encoding: "utf8", env: process.env },
+      );
+      const decompB = spawnSync(
+        process.execPath,
+        [
+          reaScript,
+          "decompile",
+          targetB,
+          funcOrAddr,
+          "--filter-output",
+          "normalized_result",
+        ],
+        { encoding: "utf8", env: process.env },
+      );
+
+      const linesA = (decompA.stdout || "").split(/\r?\n/);
+      const linesB = (decompB.stdout || "").split(/\r?\n/);
+
+      console.log(`\n==== PSEUDOCODE DIFF: ${funcOrAddr} ====`);
+      let diffCount = 0;
+      const maxLines = Math.max(linesA.length, linesB.length);
+      for (let i = 0; i < maxLines; i++) {
+        const la = linesA[i] ?? "";
+        const lb = linesB[i] ?? "";
+        if (la !== lb) {
+          diffCount++;
+          if (la) console.log(`  - ${la}`);
+          if (lb) console.log(`  + ${lb}`);
+        }
+      }
+      if (diffCount === 0) {
+        console.log(`[+] Pseudocode is identical for '${funcOrAddr}'.`);
+      } else {
+        console.log(
+          `\n[!] Found ${diffCount} modified line(s) in '${funcOrAddr}'.`,
+        );
+      }
+      console.log(`====\n`);
+      break;
+    }
+
     console.log("[*] Querying procedures in both artifacts via REA engine...");
     const procA = spawnSync(
       process.execPath,
@@ -388,9 +500,8 @@ switch (command) {
     if (onlyInB.length > 10)
       console.log(`      ... and ${onlyInB.length - 10} more`);
 
-    console.log(
-      `\n[+] Focus investigation on newly introduced symbols in target B.`,
-    );
+    console.log(`\n[+] To diff a specific decompiled function, run:`);
+    console.log(`    npm run ctf -- diff <binaryA> <binaryB> <function_name>`);
     break;
   }
 
@@ -429,11 +540,13 @@ switch (command) {
 
     // Check Byte Instructions
     for (const inst of ANTI_RE_PATTERNS.byteInstructions) {
+      if (!inst.rawFileSafe) continue; // skip 0xCC-class noise in raw-file mode
       const needle = Buffer.from(inst.pattern, "hex");
       if (fileBytes.indexOf(needle) !== -1) {
         trapsFound++;
-        console.log(`[!] [Instruction] ${inst.name} (opcode: ${inst.pattern})`);
-        console.log(`    Description: ${inst.desc}`);
+        console.log(
+          `[!] [Instruction] ${inst.name} (opcode: ${inst.pattern}) — ${inst.desc}`,
+        );
       }
     }
 
@@ -493,16 +606,13 @@ switch (command) {
       `[*] Spawning Frida session with recipe: ${recipe} (${scriptName})`,
     );
     console.log(`[*] Target: ${target}`);
-    const fridaProc = spawn("frida", ["-l", scriptPath, "-f", target], {
-      stdio: "inherit",
-      shell: true,
-    });
-    fridaProc.on("error", (err) => {
-      console.log(
-        `[!] Frida launcher notice: ensure 'frida' CLI is installed or use REA MCP Frida tools.`,
-      );
-      console.log(`    Recipe script is ready at: ${scriptPath}`);
-    });
+    runReaCommand([
+      "instrument-with-frida",
+      "spawn",
+      target,
+      "--script-file",
+      scriptPath,
+    ]);
     break;
   }
 
@@ -514,12 +624,21 @@ switch (command) {
       );
       process.exit(1);
     }
+    const py = resolvePython();
+    if (!py) {
+      console.error("[-] Python 3 not found on PATH or via py launcher.");
+      process.exit(1);
+    }
     const angrScript = join(packageRoot, "scripts", "lib", "angr-solve.py");
     const forwardedArgs = args.slice(2);
-    const proc = spawn("python", [angrScript, target, ...forwardedArgs], {
-      stdio: "inherit",
-      env: process.env,
-    });
+    const proc = spawn(
+      py.cmd,
+      [...py.args, angrScript, target, ...forwardedArgs],
+      {
+        stdio: "inherit",
+        env: process.env,
+      },
+    );
     proc.on("exit", (code) => {
       process.exit(code ?? 0);
     });
@@ -534,12 +653,21 @@ switch (command) {
       );
       process.exit(1);
     }
+    const py = resolvePython();
+    if (!py) {
+      console.error("[-] Python 3 not found on PATH or via py launcher.");
+      process.exit(1);
+    }
     const yaraScript = join(packageRoot, "scripts", "lib", "yara-scan.py");
     const forwardedArgs = args.slice(2);
-    const proc = spawn("python", [yaraScript, target, ...forwardedArgs], {
-      stdio: "inherit",
-      env: process.env,
-    });
+    const proc = spawn(
+      py.cmd,
+      [...py.args, yaraScript, target, ...forwardedArgs],
+      {
+        stdio: "inherit",
+        env: process.env,
+      },
+    );
     proc.on("exit", (code) => {
       process.exit(code ?? 0);
     });
@@ -550,41 +678,27 @@ switch (command) {
     const target = resolveTarget(args[1]);
     const func = args[2] || "main";
     const fmt = args[3] || "mermaid";
+    const depth = parseInt(args[4] || "1", 10);
     if (!target) {
       console.error(
-        "Usage: npm run ctf -- callgraph <binary> [func=main] [mermaid|dot]",
+        "Usage: npm run ctf -- callgraph <binary> [func=main] [mermaid|dot] [depth=1]",
       );
       process.exit(1);
     }
     console.log(
-      `[*] Extracting call graph for '${func}' in ${basename(target)}...`,
+      `[*] Building real call graph for '${func}' in ${basename(target)} (BFS depth ${depth})...`,
     );
-    const reaScript = join(packageRoot, "scripts", "rea.mjs");
-    const proc = spawnSync(
-      process.execPath,
-      [
-        reaScript,
-        "function",
-        target,
-        func,
-        "--filter-output",
-        "normalized_result",
-      ],
-      {
-        encoding: "utf8",
-        env: process.env,
-      },
+    const edges = buildCallGraph(packageRoot, target, func, depth);
+    if (edges.length === 0) {
+      console.error(
+        `[-] No callee edges resolved. Is '${func}' a defined function? Try an 0x address.`,
+      );
+      process.exit(2);
+    }
+    console.log(renderCallGraph(edges, fmt));
+    console.error(
+      `[+] ${edges.length} edges across ${new Set(edges.flatMap((e) => [e.from, e.to])).size} nodes.`,
     );
-    const lines = (proc.stdout || "")
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const dummyNodes = [
-      { from: func, to: "check_input" },
-      { from: "check_input", to: "validate_flag" },
-    ];
-    const output = renderCallGraph(dummyNodes, fmt);
-    console.log(output);
     break;
   }
 
@@ -612,8 +726,9 @@ switch (command) {
   }
 
   case "doctor": {
-    runReaCommand(["doctor", "--provider", "ghidra"]);
-    break;
+    runReaCommandSync(["doctor", "--provider", "ghidra"]);
+    const ok = doctorCtf();
+    process.exit(ok ? 0 : 1);
   }
 
   default: {

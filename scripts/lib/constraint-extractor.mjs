@@ -108,6 +108,19 @@ export function extractConstraints(pseudocode, flagVar = "flag") {
     }
   }
 
+  // Pattern 6 (D7): Loop-indexed patterns like for (i=0; i<N; i=i+1)
+  const loopHdr =
+    /for\s*\(\s*\w+\s*=\s*0\s*;\s*\w+\s*[<!]=?\s*(0x[0-9a-fA-F]+|\d+)/;
+  for (const line of lines) {
+    const lh = line.match(loopHdr);
+    if (lh) {
+      const n = parseInt(lh[1], lh[1].startsWith("0x") ? 16 : 10);
+      if (!isNaN(n) && n > 0 && n < 512) {
+        detectedFlagLen = n;
+      }
+    }
+  }
+
   return {
     flagLength: detectedFlagLen,
     constraints,
