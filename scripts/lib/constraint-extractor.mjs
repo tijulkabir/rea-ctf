@@ -53,40 +53,55 @@ export function extractConstraints(pseudocode, flagVar = "flag") {
     tables[tableName][idx] = val;
   }
 
-  // 2. Scan for loop headers: for (var = 0; var < BOUND; ...)
+  // 2. Scan for loop headers: for (var = 0; var < BOUND; ...) or i = 0; while (i < BOUND)
   const loopHeaderRegex =
     /for\s*\(\s*(?:(?:unsigned\s+)?(?:int\d+_t|int|uint|long|size_t|ulong)\s+)?([a-zA-Z_]\w*)\s*=\s*(\d+)\s*;\s*\1\s*(<|<=|!=)\s*(0x[0-9a-fA-F]+|\d+)\s*;/g;
+  const whileHeaderRegex =
+    /(?:(?:unsigned\s+)?(?:int\d+_t|int|uint|long|size_t|ulong)\s+)?([a-zA-Z_]\w*)\s*=\s*(\d+)\s*;\s*while\s*\(\s*\1\s*(<|<=|!=)\s*(0x[0-9a-fA-F]+|\d+)\s*\)/g;
   let loopMatch;
   const detectedLoops = [];
 
-  while ((loopMatch = loopHeaderRegex.exec(pseudocode)) !== null) {
-    const loopVar = loopMatch[1];
-    const startVal = parseInt(loopMatch[2]);
-    const cmpOp = loopMatch[3];
-    const rawBound = loopMatch[4];
+  const pushLoop = (loopVar, startVal, cmpOp, rawBound, bodyStart, isWhile) => {
     const numBound = parseInt(rawBound, rawBound.startsWith("0x") ? 16 : 10);
     const bound = cmpOp === "<=" ? numBound + 1 : numBound;
-
     if (bound > 0 && bound < 1024) {
-      if (!flagLenExplicit) {
-        detectedFlagLen = bound;
-      } else {
-        detectedFlagLen = Math.max(detectedFlagLen, bound);
-      }
+      detectedFlagLen = !flagLenExplicit
+        ? bound
+        : Math.max(detectedFlagLen, bound);
     }
-
-    const afterLoop = pseudocode.slice(
-      loopMatch.index + loopMatch[0].length,
-      loopMatch.index + loopMatch[0].length + 600,
-    );
+    const afterLoop = pseudocode.slice(bodyStart, bodyStart + 600);
+    const body = isWhile
+      ? loopBody(pseudocode, bodyStart, true)
+      : loopBody(pseudocode, bodyStart, false);
     detectedLoops.push({
       loopVar,
       startVal,
       bound,
       bodySnippet: afterLoop,
-      body: loopBody(pseudocode, loopMatch.index + loopMatch[0].length),
+      body,
       matched: false,
     });
+  };
+
+  while ((loopMatch = loopHeaderRegex.exec(pseudocode)) !== null) {
+    pushLoop(
+      loopMatch[1],
+      parseInt(loopMatch[2]),
+      loopMatch[3],
+      loopMatch[4],
+      loopMatch.index + loopMatch[0].length,
+      false,
+    );
+  }
+  while ((loopMatch = whileHeaderRegex.exec(pseudocode)) !== null) {
+    pushLoop(
+      loopMatch[1],
+      parseInt(loopMatch[2]),
+      loopMatch[3],
+      loopMatch[4],
+      loopMatch.index + loopMatch[0].length,
+      true,
+    );
   }
 
   // Check explicit strlen check: strlen(input) != 0xXX
@@ -114,10 +129,19 @@ export function extractConstraints(pseudocode, flagVar = "flag") {
       const trimmed = bl.trim();
       if (!trimmed || trimmed.startsWith("//")) continue;
 
-      const cleanLine = trimmed.replace(
-        /\((?:char|byte|int\d*|uint\d*|long|ulong|undefined\d*)\s*\*?\)/g,
-        "",
-      );
+      const cleanLine = trimmed
+        .replace(
+          /\((?:char|byte|int\d*|uint\d*|long|ulong|undefined\d*)\s*\*?\)/g,
+          "",
+        )
+        .replace(
+          /\*\s*\(?\s*([a-zA-Z_]\w*)\s*\+\s*([a-zA-Z_]\w*)\s*\)?/g,
+          "$1[$2]",
+        )
+        .replace(
+          new RegExp(`\\(\\s*(${inputVarGroup}\\[${loopVar}\\])\\s*\\)`, "g"),
+          "$1",
+        );
 
       // Check: (input[var] ^ KEY[var % M]) == TARGET[var] or != TARGET[var]
       const keyArrXorRegex = new RegExp(
@@ -178,24 +202,25 @@ export function extractConstraints(pseudocode, flagVar = "flag") {
         continue;
       }
 
-      // Check: (input[var] + CONST) == TARGET[var] or != TARGET[var]
+      // Check: (input[var] +|- CONST) == TARGET[var] or != TARGET[var]
       const constAddRegex = new RegExp(
-        `\\(?\\s*${inputVarGroup}\\[${loopVar}\\]\\s*\\+\\s*(0x[0-9a-fA-F]+|\\d+)\\s*\\)?\\s*(?:==|!=)\\s*([a-zA-Z_]\\w*)\\[${loopVar}\\]`,
+        `\\(?\\s*${inputVarGroup}\\[${loopVar}\\]\\s*([+-])\\s*(0x[0-9a-fA-F]+|\\d+)\\s*\\)?\\s*(?:==|!=)\\s*([a-zA-Z_]\\w*)\\[${loopVar}\\]`,
       );
       const constAddMatch = cleanLine.match(constAddRegex);
       if (constAddMatch) {
-        const addConst = constAddMatch[1];
-        const targetTable = constAddMatch[2];
+        const op = constAddMatch[1];
+        const addConst = constAddMatch[2];
+        const targetTable = constAddMatch[3];
 
         let tableDefs = "";
         if (tables[targetTable]) {
           tableDefs += `    ${targetTable} = [${tables[targetTable].map((v) => "0x" + v.toString(16)).join(", ")}]\n`;
         }
 
-        const code = `${tableDefs}    for ${loopVar} in range(${startVal}, min(FLAG_LEN, ${bound})):\n        s.add((${flagVar}[${loopVar}] + ${addConst}) & 0xFF == ${targetTable}[${loopVar}])`;
+        const code = `${tableDefs}    for ${loopVar} in range(${startVal}, min(FLAG_LEN, ${bound})):\n        s.add((${flagVar}[${loopVar}] ${op} ${addConst}) & 0xFF == ${targetTable}[${loopVar}])`;
 
         constraints.push({
-          type: "loop_add_const",
+          type: op === "+" ? "loop_add_const" : "loop_sub_const",
           loopVar,
           bound,
           comment: trimmed,
@@ -348,14 +373,16 @@ export function extractConstraints(pseudocode, flagVar = "flag") {
 }
 
 /** Body text of the loop whose header ends at `headerEnd` (brace-matched, or single statement). */
-export function loopBody(src, headerEnd) {
+export function loopBody(src, headerEnd, isWhile = false) {
   let i = headerEnd;
-  // headerEnd sits after "for (init; cond;" — skip the increment clause to the closing ')'
   let depth = 1;
-  while (i < src.length && depth > 0) {
-    if (src[i] === "(") depth++;
-    else if (src[i] === ")") depth--;
-    i++;
+  if (!isWhile) {
+    // headerEnd sits after "for (init; cond;" — skip the increment clause to the closing ')'
+    while (i < src.length && depth > 0) {
+      if (src[i] === "(") depth++;
+      else if (src[i] === ")") depth--;
+      i++;
+    }
   }
   while (i < src.length && /\s/.test(src[i])) i++;
   if (src[i] !== "{") {

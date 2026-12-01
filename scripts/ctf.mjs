@@ -41,9 +41,15 @@ import { runAutoSolve } from "./lib/auto-solve-pipeline.mjs";
 import { resolvePython, pythonHasModule } from "./lib/proc-env.mjs";
 import { doctorCtf } from "./lib/doctor-ctf.mjs";
 import { traceTaint } from "./lib/taint-tracker.mjs";
-import { runGhidraScript } from "./lib/ghidra-script-runner.mjs";
+import {
+  runGhidraScript,
+  runGhidraScriptSync,
+} from "./lib/ghidra-script-runner.mjs";
 import { decodeIoctl, IRP_MJ } from "./lib/driver-analyzer.mjs";
 import { parseSections, detectBinaryFormat } from "./lib/binary-sections.mjs";
+import { runHookCommand } from "./lib/hook-runner.mjs";
+import { runUnpackCommand } from "./lib/unpacker.mjs";
+import { dispatchPwnSubcommand } from "./lib/pwn-workflow.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -119,10 +125,10 @@ Core Reversing Commands:
   xrefs      <binary> <func|addr>    Find incoming and outgoing cross-references
 
 Combat & Solving Moves:
-  pwn        <subcmd> [args]         Pwn kit: checksec, cyclic, badchars, fmtstr
-  rop        <binary> [opts]         ROP gadget finding & chain generator (--call)
-  taint      <binary> [func=main]    Source-to-sink dataflow taint tracking
-  concolic   <binary> [options]      Concolic Symbion solver (--find, --symbolize-at, --gdb)
+  pwn        <subcmd> [args]         Pwn kit: checksec, init, template, libc, seccomp, offset, dbg, fmtstr, cyclic, badchars, heap-mangle, heap-demangle, audit
+  rop        <binary> [opts]         ROP gadget inventory/sequence (--libc, --gadgets, --call)
+  taint      <binary> [func=main]    Static taint, fmtstr, bounds & heap lifecycle audit
+  concolic   <binary> [options]      Concolic Symbion solver (--find, --symbolize-at, --auto-gdb)
   unflatten  <binary> <func> [opts]  OLLVM control-flow dispatcher unflattener
   gscript    <binary> <script>       Headless Ghidra FlatProgramAPI script runner
   driver     <sys> | ioctl <0xcode>  Windows kernel driver & IOCTL dispatch analyzer
@@ -130,11 +136,13 @@ Combat & Solving Moves:
   fw         <firmware.bin>          Firmware header and region analyzer
   ebpf       <bytecode.bin>          eBPF bytecode disassembler
   detect     <binary>                Detect packing (UPX/VMProtect/Themida), entropy & anomalies
+  unpack     <binary> [--out <p>]    Unpack UPX (with magic repair) or extract PyInstaller CArchive
+  slices     <binary> <func|0xaddr>  Locate loop basic-block slices in Ghidra for microexec
   diff       <binA> <binB> [func]    Binary comparison (pseudocode diff & modifications)
   template   <binary> [func] [out]   Smart solver generator (auto-extracts Z3 constraints)
-  emulate    <binary> [options]      angr symbolic execution (--find, --avoid, --length)
+  emulate    <binary> [options]      angr symbolic execution (--find, --avoid, --input-mode)
   traps      <binary>                Scan for anti-debug (ptrace, IsDebuggerPresent, timing)
-  hook       <binary> <recipe>       Inject pre-built Frida hooks (strcmp, ptrace, crypto, malloc)
+  hook       <binary> <recipe>       Inject Frida hooks or run --ltrace/--strace (--duration-ms)
   callgraph  <binary> <func> [fmt]   Render procedure call graph (mermaid | dot)
   scan       <binary> [--rules yar]  Scan for crypto constants (AES, Base64, MD5, SHA-256)
   auto-solve <binary>                Autonomous pipeline (triage -> callgraph -> taint -> SMT)
@@ -619,70 +627,45 @@ switch (command) {
   }
 
   case "hook": {
+    runHookCommand(args.slice(1), packageRoot, resolveTarget, runReaCommand);
+    break;
+  }
+
+  case "unpack": {
+    runUnpackCommand(args, resolveTarget);
+    break;
+  }
+
+  case "slices": {
     const target = resolveTarget(args[1]);
-    const recipe = args[2] || "strcmp";
+    const func = args[2] || "main";
     if (!target) {
-      console.error("Usage: npm run ctf -- hook <binary> [recipe]");
-      console.error(
-        "Available recipes: strcmp, ptrace, debugger, crypto, malloc",
-      );
+      console.error("Usage: npm run ctf -- slices <binary> <func|0xaddr>");
       process.exit(1);
     }
-
-    const fileBuf = existsSync(target) ? readFileSync(target) : null;
-    const { isDll } = detectBinaryFormat(fileBuf, target);
-    if (isDll) {
-      console.error(
-        `[-] Cannot spawn '${basename(target)}' directly: target is a dynamic library (DLL / shared object).`,
+    const work = mkdtempSync(join(tmpdir(), "rea-slices-"));
+    const outFile = join(work, "slices.jsonl");
+    try {
+      runGhidraScriptSync(
+        target,
+        join(
+          packageRoot,
+          "scripts",
+          "lib",
+          "ghidra-scripts",
+          "SliceFinder.java",
+        ),
+        [func, outFile],
       );
-      console.error(
-        `[*] For libraries, inject via an active host process or rundll32:`,
-      );
-      console.error(
-        `    rundll32 mode:   npm run ctf -- hook rundll32.exe ${recipe} -- "${target},DllMain"`,
-      );
-      console.error(
-        `    attach to PID:   npx rea instrument-with-frida attach <PID> --script-file <path>`,
-      );
-      process.exit(1);
+      if (!existsSync(outFile)) {
+        console.error("[-] No loop slices recovered.");
+        process.exit(2);
+      }
+      const raw = readFileSync(outFile, "utf8").trim();
+      console.log(raw || "[-] Zero back-edge loop slices found.");
+    } finally {
+      rmSync(work, { recursive: true, force: true });
     }
-
-    const recipeMap = {
-      strcmp: "leak-strcmp.js",
-      ptrace: "bypass-ptrace.js",
-      debugger: "bypass-debugger.js",
-      crypto: "dump-crypto-keys.js",
-      malloc: "trace-malloc.js",
-    };
-
-    const scriptName = recipeMap[recipe] || recipe;
-    const scriptPath = join(
-      packageRoot,
-      "scripts",
-      "lib",
-      "frida-recipes",
-      scriptName,
-    );
-
-    if (!existsSync(scriptPath)) {
-      console.error(`[-] Frida recipe not found: ${scriptPath}`);
-      console.error(
-        `    Available recipes: ${Object.keys(recipeMap).join(", ")}`,
-      );
-      process.exit(1);
-    }
-
-    console.log(
-      `[*] Spawning Frida session with recipe: ${recipe} (${scriptName})`,
-    );
-    console.log(`[*] Target: ${target}`);
-    runReaCommand([
-      "instrument-with-frida",
-      "spawn",
-      target,
-      "--script-file",
-      scriptPath,
-    ]);
     break;
   }
 
@@ -813,30 +796,49 @@ switch (command) {
     const rest = args.slice(2);
     if (!sub) {
       console.error(
-        "Usage: npm run ctf -- pwn <checksec|cyclic|badchars|fmtstr> [arguments]",
+        "Usage: npm run ctf -- pwn <checksec|init|template|libc|seccomp|offset|dbg|cyclic|badchars|fmtstr|heap-mangle|heap-demangle|audit> [args]",
       );
       console.error("Examples:");
       console.error("  npm run ctf -- pwn checksec <binary>");
+      console.error(
+        "  npm run ctf -- pwn init <binary> --libc libc.so.6 --ld ld.so",
+      );
+      console.error(
+        "  npm run ctf -- pwn template <binary> --libc libc.so.6 --remote 127.0.0.1:9001",
+      );
+      console.error("  npm run ctf -- pwn libc <libc.so.6>");
+      console.error("  npm run ctf -- pwn seccomp <binary>");
+      console.error("  npm run ctf -- pwn offset <binary>");
+      console.error(
+        '  npm run ctf -- pwn dbg <binary> --break main --cmds "vmmap;canary;bins"',
+      );
       console.error("  npm run ctf -- pwn cyclic --length 64");
-      console.error("  npm run ctf -- pwn cyclic --find 0x6161616c");
-      console.error('  npm run ctf -- pwn badchars --exclude "00 0a 0d"');
-      console.error("  npm run ctf -- pwn fmtstr --max 20");
+      console.error(
+        "  npm run ctf -- pwn heap-mangle 0x55555555b2a0 0x55555555b010",
+      );
+      console.error("  npm run ctf -- pwn audit <binary>");
       process.exit(1);
     }
+    const handled = dispatchPwnSubcommand(
+      sub,
+      rest,
+      packageRoot,
+      resolveTarget,
+    );
+    if (handled !== false) break;
+
     const py = resolvePython();
     if (!py) {
       console.error("[-] Python 3 not found.");
       process.exit(3);
     }
     const kit = join(packageRoot, "scripts", "lib", "pwn-kit.py");
-    // checksec takes a binary (resolve it); others are offline math.
-    if (sub === "checksec") {
-      if (!rest[0]) {
-        console.error("Usage: npm run ctf -- pwn checksec <binary>");
+    if (sub === "checksec" || sub === "libc") {
+      if (!rest[0] || rest[0].startsWith("--")) {
+        console.error(`Usage: npm run ctf -- pwn ${sub} <file>`);
         process.exit(1);
       }
-      const t = resolveTarget(rest[0]);
-      rest[0] = t;
+      rest[0] = resolveTarget(rest[0]);
     }
     const proc = spawn(py.cmd, [...py.args, kit, sub, ...rest], {
       stdio: "inherit",
@@ -853,21 +855,25 @@ switch (command) {
       console.error("Usage: npm run ctf -- taint <binary> [func=main]");
       process.exit(1);
     }
-    console.log(`[*] Source->sink taint from '${root}' (depth 2)...`);
+    console.log(
+      `[*] Static taint & Pwn bounds audit from '${root}' (depth 2)...`,
+    );
     const res = traceTaint(packageRoot, target, root);
     if (!res.length) {
-      console.log("[+] No source-to-sink flow found in scanned functions.");
+      console.log(
+        "[+] No source-to-sink or bounds/format-string hazards found in scanned functions.",
+      );
       break;
     }
     for (const { fn, findings } of res) {
       for (const f of findings) {
         console.log(
-          `[!] ${fn}: tainted '${f.var}' reaches ${f.sink}()  >> ${f.line}`,
+          `[!] ${fn} [${f.kind || "taint"}]: '${f.var}' -> ${f.sink}  >> ${f.line}`,
         );
       }
     }
     console.log(
-      `[+] ${res.reduce((n, r) => n + r.findings.length, 0)} tainted sink(s). Prioritize these for exploitation/fuzzing.`,
+      `[+] ${res.reduce((n, r) => n + r.findings.length, 0)} hazard(s) detected.`,
     );
     break;
   }
@@ -876,7 +882,7 @@ switch (command) {
     const target = resolveTarget(args[1]);
     if (!target) {
       console.error(
-        "Usage: npm run ctf -- rop <binary> [--call func,arg1,...]",
+        'Usage: npm run ctf -- rop <binary> [--libc libc.so.6] [--gadgets "pop rdi"|*] [--call func,arg1,...]',
       );
       process.exit(1);
     }
@@ -885,15 +891,16 @@ switch (command) {
       console.error("[-] pwntools unavailable.");
       process.exit(3);
     }
+    const ropArgs = args.slice(2);
+    const libcIdx = ropArgs.indexOf("--libc");
+    if (libcIdx >= 0 && ropArgs[libcIdx + 1]) {
+      ropArgs[libcIdx + 1] = resolveTarget(ropArgs[libcIdx + 1]);
+    }
     const kit = join(packageRoot, "scripts", "lib", "pwn-kit.py");
-    const proc = spawn(
-      py.cmd,
-      [...py.args, kit, "rop", target, ...args.slice(2)],
-      {
-        stdio: "inherit",
-        env: process.env,
-      },
-    );
+    const proc = spawn(py.cmd, [...py.args, kit, "rop", target, ...ropArgs], {
+      stdio: "inherit",
+      env: process.env,
+    });
     proc.on("exit", (c) => process.exit(c ?? 0));
     break;
   }

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """
 REA // angr Symbolic Execution Runner
-Automatically explores binary state space to find inputs reaching target addresses.
+Explores binary state space to find inputs reaching target addresses across
+stdin, argv, or file input modes with configurable exploration strategies.
 """
 
-import sys
 import argparse
+import os
+import sys
+import tempfile
+import time
 import angr
 from angr import claripy
+
 
 def parse_addr(val):
     if not val:
@@ -20,14 +25,20 @@ def parse_addr(val):
     except ValueError:
         return int(val)
 
+
 def main():
     parser = argparse.ArgumentParser(description="REA CTF angr Symbolic Solver")
     parser.add_argument("binary", help="Path to target binary")
     parser.add_argument("--find", required=True, help="Target address or symbol to reach (hex)")
     parser.add_argument("--avoid", default="", help="Comma-separated addresses to avoid (hex)")
-    parser.add_argument("--length", type=int, default=32, help="Symbolic flag/input length in bytes (default: 32)")
+    parser.add_argument("--length", type=int, default=32, help="Symbolic input length in bytes (default: 32)")
     parser.add_argument("--prefix", default="", help="Known flag prefix e.g. CTF{")
-    parser.add_argument("--ascii-only", action="store_true", default=True, help="Constrain input to printable ASCII")
+    parser.add_argument("--input-mode", choices=["stdin", "argv", "file"], default="stdin", help="How target reads input")
+    parser.add_argument("--input-file", default="flag.txt", help="Virtual filename when --input-mode file")
+    parser.add_argument("--no-ascii", action="store_true", help="Allow arbitrary 0x00..0xFF bytes instead of printable ASCII")
+    parser.add_argument("--dfs", action="store_true", help="Use DFS exploration to reduce memory blowup")
+    parser.add_argument("--veritesting", action="store_true", help="Enable Veritesting state merging")
+    parser.add_argument("--timeout", type=int, default=120, help="Exploration timeout in seconds (default: 120)")
     parser.add_argument("--base-addr", default=None, help="Base address override (for PIE binaries)")
 
     args = parser.parse_args()
@@ -42,43 +53,61 @@ def main():
     print(f"[*] Loading binary into angr: {args.binary}")
     project = angr.Project(args.binary, **load_options)
 
-    # Resolve symbol if find was given as name
-    if find_target is None and hasattr(project.loader.main_object, 'get_symbol'):
+    if find_target is None and hasattr(project.loader.main_object, "get_symbol"):
         sym = project.loader.main_object.get_symbol(args.find)
         if sym:
             find_target = sym.rebased_addr
 
-    print(f"[*] Target address (find):  {hex(find_target) if find_target else args.find}")
+    print(f"[*] Target (find): {hex(find_target) if find_target else args.find} | Mode: {args.input_mode}")
     if avoid_targets:
-        print(f"[*] Avoid addresses:        {[hex(a) for a in avoid_targets]}")
+        print(f"[*] Avoid:         {[hex(a) for a in avoid_targets]}")
 
-    # Create symbolic input
     flag_chars = [claripy.BVS(f"flag_{i}", 8) for i in range(args.length)]
     flag_bytes = claripy.Concat(*flag_chars)
 
-    initial_state = project.factory.full_init_state(
-        stdin=flag_bytes,
-        add_options={
-            angr.options.ZERO_FILL_UNCONSTRAINED_MEMORY,
-            angr.options.LAZY_SOLVES,
-        }
-    )
+    state_opts = {
+        angr.options.ZERO_FILL_UNCONSTRAINED_MEMORY,
+        angr.options.LAZY_SOLVES,
+    }
+    if args.input_mode == "argv":
+        sym_arg = claripy.Concat(flag_bytes, claripy.BVV(0, 8))
+        initial_state = project.factory.full_init_state(
+            args=[args.binary, sym_arg],
+            add_options=state_opts,
+        )
+    elif args.input_mode == "file":
+        sim_file = angr.SimFile(args.input_file, content=flag_bytes, size=args.length)
+        initial_state = project.factory.full_init_state(
+            args=[args.binary, args.input_file],
+            fs={args.input_file: sim_file},
+            add_options=state_opts,
+        )
+    else:
+        initial_state = project.factory.full_init_state(
+            stdin=flag_bytes,
+            add_options=state_opts,
+        )
 
-    # Constrain to printable ASCII
-    if args.ascii_only:
+    if not args.no_ascii:
         for c in flag_chars:
             initial_state.solver.add(claripy.And(c >= 0x20, c <= 0x7E))
 
-    # Add prefix constraints if provided
     if args.prefix:
         for i, ch in enumerate(args.prefix):
             if i < len(flag_chars):
                 initial_state.solver.add(flag_chars[i] == ord(ch))
 
-    sm = project.factory.simulation_manager(initial_state)
+    sm = project.factory.simulation_manager(initial_state, veritesting=args.veritesting)
+    if args.dfs:
+        sm.use_technique(angr.exploration_techniques.DFS())
 
-    print("[*] Exploring execution states...")
-    sm.explore(find=find_target, avoid=avoid_targets)
+    deadline = time.monotonic() + max(args.timeout, 1)
+
+    print(f"[*] Exploring states (timeout={args.timeout}s, dfs={args.dfs}, veritesting={args.veritesting})...")
+    explore_kwargs = {"find": find_target, "avoid": avoid_targets}
+    if args.timeout > 0:
+        explore_kwargs["until"] = lambda _sm: time.monotonic() > deadline
+    sm.explore(**explore_kwargs)
 
     if sm.found:
         found_state = sm.found[0]
@@ -87,15 +116,18 @@ def main():
         print("[+] SUCCESS! Target reached.")
         print(f"[+] Raw input (hex):   {solution.hex()}")
         try:
-            decoded = solution.decode('utf-8', errors='replace').rstrip('\x00')
+            decoded = solution.decode("utf-8", errors="replace").rstrip("\x00")
             print(f"[+] Recovered input:   {decoded}")
         except Exception:
             pass
         print("=" * 60)
-    else:
-        print("\n[-] Exploration finished: No path found reaching target.")
-        if sm.errored:
-            print(f"[-] Errored states: {len(sm.errored)}")
+        return 0
+
+    print("\n[-] Exploration finished: No path found reaching target.")
+    if sm.errored:
+        print(f"[-] Errored states: {len(sm.errored)}")
+    return 1
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

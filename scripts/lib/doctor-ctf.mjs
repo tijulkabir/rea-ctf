@@ -1,5 +1,25 @@
 import { spawnSync } from "node:child_process";
-import { resolvePython, pythonHasModule } from "./proc-env.mjs";
+import {
+  detectPwndbg,
+  findExecutable,
+  pythonHasModule,
+  resolvePython,
+} from "./proc-env.mjs";
+
+const KALI_TOOLS = [
+  { name: "gdb", hint: "sudo apt install gdb" },
+  { name: "patchelf", hint: "sudo apt install patchelf" },
+  { name: "pwninit", hint: "cargo install pwninit (or GitHub release)" },
+  { name: "one_gadget", hint: "sudo gem install one_gadget" },
+  { name: "seccomp-tools", hint: "sudo gem install seccomp-tools" },
+  { name: "ROPgadget", hint: "pip install ropgadget" },
+  { name: "ltrace", hint: "sudo apt install ltrace" },
+  { name: "strace", hint: "sudo apt install strace" },
+  { name: "jadx", hint: "sudo apt install jadx" },
+  { name: "dot", hint: "sudo apt install graphviz" },
+  { name: "qemu-x86_64", hint: "sudo apt install qemu-user" },
+  { name: "frida", hint: "pip install frida-tools" },
+];
 
 export function doctorCtf() {
   const py = resolvePython();
@@ -29,8 +49,24 @@ export function doctorCtf() {
     const mark = r.ok ? "+" : "-";
     console.log(`  [${mark}] ${r.name.padEnd(14)} ${r.detail}`);
   }
+
+  console.log("\n---- KALI / LINUX PWN & REV EXTRAS ----");
+  const isLinux = process.platform === "linux";
+  for (const t of KALI_TOOLS) {
+    const loc = findExecutable(t.name);
+    const mark = loc ? "+" : isLinux ? "!" : "i";
+    const detail =
+      loc || (isLinux ? `missing (${t.hint})` : "linux-only / optional");
+    console.log(`  [${mark}] ${t.name.padEnd(14)} ${detail}`);
+  }
+  const pdb = detectPwndbg();
+  const pdbMark = pdb.ok ? "+" : isLinux ? "!" : "i";
   console.log(
-    `==== ${allOk ? "ALL GREEN" : "DEGRADED — install missing components"} ====\n`,
+    `  [${pdbMark}] ${"pwndbg".padEnd(14)} ${pdb.ok ? pdb.detail : isLinux ? "missing (install pwndbg for heap/ctx)" : "linux-only / optional"}`,
+  );
+
+  console.log(
+    `\n==== ${allOk ? "ALL GREEN" : "DEGRADED — install missing components"} ====\n`,
   );
   return allOk;
 }

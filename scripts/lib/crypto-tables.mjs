@@ -647,6 +647,14 @@ export function classifyPermutation(s, { metrics = true } = {}) {
         : out.differentialUniformity >= 64
           ? "weak (near-linear)"
           : "moderate";
+    out.cipherProfile =
+      out.differentialUniformity <= 4 && out.nonlinearity === 112
+        ? "Nyberg GF(2^8)-inv class (AES/SM4/Camellia/Kuznyechik candidate)"
+        : out.differentialUniformity <= 8 && out.nonlinearity >= 96
+          ? "Strong Feistel/ARX S-box (Skipjack/Whirlpool-class)"
+          : out.differentialUniformity >= 256
+            ? "Affine/GF(2)-linear permutation (no algebraic resistance)"
+            : "Generic/custom permutation";
   }
   return out;
 }

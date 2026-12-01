@@ -28,6 +28,7 @@ import { resolvePython } from "./proc-env.mjs";
 import { buildCallGraph } from "./callgraph-build.mjs";
 import { traceTaint } from "./taint-tracker.mjs";
 import { parseSections, detectBinaryFormat } from "./binary-sections.mjs";
+import { selectTopCandidates } from "./candidate-ranker.mjs";
 
 function dataModelFor(fmt) {
   if (fmt.bits === 32) return "ilp32";
@@ -148,27 +149,18 @@ export function runAutoSolve(targetPath, packageRoot) {
     { encoding: "utf8", env: process.env },
   );
 
-  let candidateFunc = "main";
-  const funcKeywords = [
-    "validate",
-    "check",
-    "verify",
-    "flag",
-    "auth",
-    "license",
-    "solve",
-  ];
-  if (searchProc.stdout) {
-    for (const kw of funcKeywords) {
-      const match = searchProc.stdout.match(new RegExp(`(\\w*${kw}\\w*)`, "i"));
-      if (match && match[1]) {
-        candidateFunc = match[1];
-        console.log(
-          `    [+] High-probability validation candidate: ${candidateFunc}`,
-        );
-        break;
-      }
-    }
+  const fmtInfo = detectBinaryFormat(fileBytes, targetPath);
+  const ranked = selectTopCandidates(searchProc.stdout || "", {
+    isDll: fmtInfo.isDll,
+    packageRoot,
+    binaryPath: targetPath,
+    deep: process.env.REA_CTF_DEEP_RANK === "1",
+  });
+  const candidateFunc = ranked[0]?.name || "main";
+  for (const c of ranked.slice(0, 3)) {
+    console.log(
+      `    [+] Candidate: ${c.name} (score=${c.score}, ${c.reasons.join(", ")})`,
+    );
   }
 
   // [5/8] REAL CALLGRAPH OF CANDIDATE

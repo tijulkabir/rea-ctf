@@ -1,7 +1,7 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname, basename } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 /**
  * Quote one argument for a `cmd.exe /d /s /c "..."` command line. Batch files
@@ -19,33 +19,20 @@ export function quoteCmdArg(arg) {
   return `"${s}"`;
 }
 
-/**
- * Run an arbitrary Ghidra postScript (.java or .py) headless against a target.
- * @param {string} target
- * @param {string} scriptPath
- * @param {string[]} [scriptArgs]
- * @param {{stdio?: import("node:child_process").StdioOptions}} [options]
- *   stdio defaults to "inherit"; pass "pipe" to capture analyzer logs (the
- *   caller must then drain stdout/stderr).
- * @returns child process (its scratch project directory is removed on exit)
- */
-export function runGhidraScript(
-  target,
-  scriptPath,
-  scriptArgs = [],
-  options = {},
-) {
+function buildHeadlessInvocation(target, scriptPath, scriptArgs = []) {
   const ghidra = process.env.GHIDRA_INSTALL_DIR;
-  if (!ghidra)
+  if (!ghidra) {
     throw new Error("GHIDRA_INSTALL_DIR not set (auto-discovery failed).");
+  }
   const isWin = process.platform === "win32";
   const headless = join(
     ghidra,
     "support",
     isWin ? "analyzeHeadless.bat" : "analyzeHeadless",
   );
-  if (!existsSync(headless))
+  if (!existsSync(headless)) {
     throw new Error(`analyzeHeadless not found at ${headless}`);
+  }
   const projDir = mkdtempSync(join(tmpdir(), "rea-gscript-"));
   const argv = [
     projDir,
@@ -61,28 +48,85 @@ export function runGhidraScript(
     "-analysisTimeoutPerFile",
     "300",
   ];
-  const stdio = options.stdio ?? "inherit";
-  let child;
-  if (isWin) {
-    const line = [headless, ...argv].map(quoteCmdArg).join(" ");
-    child = spawn(
-      process.env.ComSpec || "cmd.exe",
-      ["/d", "/s", "/c", `"${line}"`],
-      {
-        stdio,
-        env: process.env,
-        windowsVerbatimArguments: true,
-      },
-    );
-  } else {
-    child = spawn(headless, argv, { stdio, env: process.env });
+  return { isWin, headless, projDir, argv };
+}
+
+function cleanupProjDir(projDir) {
+  try {
+    rmSync(projDir, { recursive: true, force: true });
+  } catch {
+    /* project lock released late; leave scratch dir for OS temp cleaner */
   }
-  child.on("exit", () => {
-    try {
-      rmSync(projDir, { recursive: true, force: true });
-    } catch {
-      /* project lock released late; leave the scratch dir for the OS temp cleaner */
-    }
-  });
+}
+
+/**
+ * Run an arbitrary Ghidra postScript (.java or .py) headless against a target.
+ */
+export function runGhidraScript(
+  target,
+  scriptPath,
+  scriptArgs = [],
+  options = {},
+) {
+  const { isWin, headless, projDir, argv } = buildHeadlessInvocation(
+    target,
+    scriptPath,
+    scriptArgs,
+  );
+  const stdio = options.stdio ?? "inherit";
+  const child = isWin
+    ? spawn(
+        process.env.ComSpec || "cmd.exe",
+        [
+          "/d",
+          "/s",
+          "/c",
+          `"${[headless, ...argv].map(quoteCmdArg).join(" ")}"`,
+        ],
+        { stdio, env: process.env, windowsVerbatimArguments: true },
+      )
+    : spawn(headless, argv, { stdio, env: process.env });
+
+  child.on("exit", () => cleanupProjDir(projDir));
   return child;
+}
+
+/**
+ * Synchronous Ghidra postScript execution for short triage scripts.
+ */
+export function runGhidraScriptSync(
+  target,
+  scriptPath,
+  scriptArgs = [],
+  timeoutMs = 120000,
+) {
+  const { isWin, headless, projDir, argv } = buildHeadlessInvocation(
+    target,
+    scriptPath,
+    scriptArgs,
+  );
+  try {
+    if (isWin) {
+      const line = [headless, ...argv].map(quoteCmdArg).join(" ");
+      return spawnSync(
+        process.env.ComSpec || "cmd.exe",
+        ["/d", "/s", "/c", `"${line}"`],
+        {
+          encoding: "utf8",
+          env: process.env,
+          timeout: timeoutMs,
+          windowsVerbatimArguments: true,
+          maxBuffer: 32 * 1024 * 1024,
+        },
+      );
+    }
+    return spawnSync(headless, argv, {
+      encoding: "utf8",
+      env: process.env,
+      timeout: timeoutMs,
+      maxBuffer: 32 * 1024 * 1024,
+    });
+  } finally {
+    cleanupProjDir(projDir);
+  }
 }

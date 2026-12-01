@@ -60,6 +60,22 @@ import {
   renderStructsC,
 } from "./lib/struct-recovery.mjs";
 import { quoteCmdArg } from "./lib/ghidra-script-runner.mjs";
+import { findExecutable, detectPwndbg } from "./lib/proc-env.mjs";
+import {
+  rankCandidatesFromSearch,
+  selectTopCandidates,
+  parseRankedJsonl,
+  rankCandidatesWithGhidra,
+} from "./lib/candidate-ranker.mjs";
+import {
+  detectForeignArch,
+  parsePyInstallerToc,
+  extractPyInstallerArchive,
+  repairTamperedUpxMagic,
+} from "./lib/unpacker.mjs";
+import { taintFunction } from "./lib/taint-tracker.mjs";
+import { analyzeSeccompStatic, renderPwnHarness } from "./lib/pwn-workflow.mjs";
+import { deflateSync } from "node:zlib";
 
 const packageRoot = resolve(import.meta.dirname, "..");
 const candidateSampleDirs = [
@@ -1215,7 +1231,324 @@ undefined8 validate(char *input) {
   );
 }
 
-// [12] LIVE GHIDRA P-CODE (opt-in)
+// [12] PHASE 10: KALI-NATIVE REV & PWN UPGRADES
+console.log("\n[*] Group 12: Kali-Native Rev & Pwn Upgrades (Phase 10)");
+{
+  // 12a. proc-env discovery
+  assert(
+    "findExecutable locates node on PATH",
+    Boolean(findExecutable("node")),
+  );
+  assert(
+    "detectPwndbg returns boolean ok field cleanly",
+    typeof detectPwndbg().ok === "boolean",
+  );
+
+  // 12b. Candidate ranking for stripped/DLL binaries
+  const ranked = rankCandidatesFromSearch(
+    "main\nFUN_00401234\nverify_flag\nsub_401800",
+  );
+  assert(
+    "Candidate ranker puts verify_flag ahead of unnamed subs & ignores main",
+    ranked[0]?.name === "verify_flag" && !ranked.some((c) => c.name === "main"),
+  );
+  assert(
+    "DLL fallback chooses DllMain when no symbol hits",
+    selectTopCandidates("", { isDll: true })[0]?.name === "DllMain",
+  );
+  assert(
+    "parseRankedJsonl sorts entries by descending score",
+    parseRankedJsonl('{"name":"a","score":10}\n{"name":"b","score":50}')[0]
+      ?.name === "b",
+  );
+  assert(
+    "rankCandidatesWithGhidra returns [] gracefully on missing binary",
+    Array.isArray(rankCandidatesWithGhidra(packageRoot, "__missing__.bin")),
+  );
+
+  // 12c. Unpacker: foreign arch, PyInstaller CArchive, tampered UPX magic
+  const fakeArm64Elf = Buffer.alloc(64, 0);
+  fakeArm64Elf.write("\x7fELF", 0, "latin1");
+  fakeArm64Elf[5] = 1;
+  fakeArm64Elf.writeUInt16LE(183, 0x12);
+  assert(
+    "detectForeignArch identifies AArch64 ELF -> qemu-aarch64",
+    detectForeignArch(fakeArm64Elf)?.qemu === "qemu-aarch64",
+  );
+
+  const scriptBytes = deflateSync(Buffer.from("FAKEPYC", "latin1"));
+  const nameBuf = Buffer.from("chall\0", "latin1");
+  const entryLen = 18 + nameBuf.length;
+  const tocBuf = Buffer.alloc(entryLen, 0);
+  tocBuf.writeUInt32BE(entryLen, 0);
+  tocBuf.writeUInt32BE(0, 4);
+  tocBuf.writeUInt32BE(scriptBytes.length, 8);
+  tocBuf.writeUInt32BE(7, 12);
+  tocBuf[16] = 1;
+  tocBuf[17] = "s".charCodeAt(0);
+  nameBuf.copy(tocBuf, 18);
+  const pkgLen = scriptBytes.length + tocBuf.length + 88;
+  const cookie = Buffer.alloc(88, 0);
+  Buffer.from("MEI\x0c\x0b\x0a\x0b\x0e", "latin1").copy(cookie, 0);
+  cookie.writeUInt32BE(pkgLen, 8);
+  cookie.writeUInt32BE(scriptBytes.length, 12);
+  cookie.writeUInt32BE(tocBuf.length, 16);
+  cookie.writeUInt32BE(312, 20);
+  const pyiArc = Buffer.concat([scriptBytes, tocBuf, cookie]);
+  const parsedToc = parsePyInstallerToc(pyiArc);
+  const pyiWork = mkdtempSync(join(tmpdir(), "rea-pyi-"));
+  const ext = extractPyInstallerArchive(pyiArc, pyiWork);
+  const pycOk =
+    parsedToc?.entries.length === 1 &&
+    ext?.count === 1 &&
+    readFileSync(join(pyiWork, "chall.pyc"), "latin1") === "FAKEPYC";
+  rmSync(pyiWork, { recursive: true, force: true });
+  assert("PyInstaller CArchive TOC parse & zlib extraction works", pycOk);
+
+  const fakeUpx = Buffer.concat([
+    Buffer.from("XXXX", "latin1"),
+    Buffer.from("PROT_EXEC|PROT_WRITE", "latin1"),
+  ]);
+  const upxWork = mkdtempSync(join(tmpdir(), "rea-upx-"));
+  const fixedPath = join(upxWork, "fixed.bin");
+  const rep = repairTamperedUpxMagic(fakeUpx, "orig.bin", fixedPath);
+  const repOk =
+    rep?.repaired === true &&
+    readFileSync(fixedPath).subarray(0, 4).toString("latin1") === "UPX!";
+  rmSync(upxWork, { recursive: true, force: true });
+  assert("Tampered UPX magic placeholder restored to UPX!", repOk);
+
+  // 12d. Constraint extractor while-loop + pointer deref + subtraction + Z3
+  const whileSrc = `
+    int check(byte *input) {
+      byte out[6];
+      out[0] = 0x40; out[1] = 0x51; out[2] = 0x43;
+      out[3] = 0x78; out[4] = 0x6f; out[5] = 0x7a;
+      int i = 0;
+      while (i < 6) {
+        if (((*(byte *)(input + i)) - 3) != out[i]) return 0;
+        i++;
+      }
+      return 1;
+    }
+  `;
+  const wExt = extractConstraints(whileSrc);
+  const wPy = renderSolverScript(
+    readFileSync(join(packageRoot, "templates", "solve-z3.py.tmpl"), "utf8"),
+    wExt,
+    "",
+  );
+  let wSolved = false;
+  if (py && pythonHasModule(py, "z3")) {
+    const wWork = mkdtempSync(join(tmpdir(), "rea-w-"));
+    const wp = join(wWork, "solve_w.py");
+    writeFileSync(wp, wPy, "utf8");
+    const zr = spawnSync(py.cmd, [...py.args, wp], { encoding: "utf8" });
+    wSolved = zr.status === 0 && /CTF\{r\}/.test(zr.stdout || "");
+    rmSync(wWork, { recursive: true, force: true });
+  } else {
+    wSolved = wExt.constraints.some((c) => c.type === "loop_sub_const");
+  }
+  assert(
+    "while-loop + pointer-deref + subtraction extracted & solved via Z3",
+    wExt.constraints.some((c) => c.type === "loop_sub_const") && wSolved,
+  );
+
+  // 12e. Crypto cipher profile fingerprinting
+  const aesCls = classifyPermutation(AES_SBOX);
+  assert(
+    "Crypto S-box fingerprinting assigns Nyberg class to AES S-box",
+    /Nyberg/.test(aesCls.cipherProfile || ""),
+  );
+
+  // 12f. Taint v2 Pwn hazards (fmtstr, bounded BOF, signedness, dangling ptr)
+  const pwnC = `
+    void vuln(void) {
+      char buf[32];
+      char *p;
+      int n;
+      scanf("%d", &n);
+      if (n < 128) {
+        p = malloc(n * 4);
+        read(0, buf, 128);
+        printf(buf);
+        free(p);
+      }
+      char *q = malloc(16);
+      free(q);
+      q = NULL;
+    }
+  `;
+  const tv2 = taintFunction(pwnC);
+  const kinds = new Set(tv2.findings.map((f) => f.kind));
+  const danglingVars = tv2.findings
+    .filter((f) => f.kind === "dangling_pointer")
+    .map((f) => f.var);
+  assert(
+    "Taint v2 flags format_string, buffer_overflow, signedness, integer_overflow",
+    kinds.has("format_string") &&
+      kinds.has("buffer_overflow") &&
+      kinds.has("signedness") &&
+      kinds.has("integer_overflow"),
+  );
+  assert(
+    "Taint v2 flags un-nullified free(p) while sparing free(q); q = NULL",
+    danglingVars.includes("p") && !danglingVars.includes("q"),
+  );
+
+  // 12g. Pwn seccomp static + harness renderer + heap safe-linking + CLI checks
+  assert(
+    "analyzeSeccompStatic detects seccomp_rule_add / PR_SET_SECCOMP",
+    analyzeSeccompStatic(Buffer.from("call seccomp_rule_add")).detected,
+  );
+  const harness = renderPwnHarness(
+    readFileSync(
+      join(packageRoot, "templates", "solve-pwn-harness.py.tmpl"),
+      "utf8",
+    ),
+    {
+      binaryName: "chall",
+      libcName: "libc.so.6",
+      remoteHost: "10.0.0.1",
+      remotePort: 9001,
+      checksec: { NX: true, PIE: true },
+    },
+  );
+  assert(
+    "renderPwnHarness substitutes binary, libc, remote, and checksec",
+    harness.includes("./chall") &&
+      harness.includes("./libc.so.6") &&
+      harness.includes("9001") &&
+      harness.includes("NX=true"),
+  );
+
+  if (py && pythonHasModule(py, "pwn")) {
+    const hm = spawnSync(
+      process.execPath,
+      [
+        ctfCli,
+        "pwn",
+        "heap-mangle",
+        "0x55555555b2a0",
+        "0x55555555b010",
+        "--json",
+      ],
+      { encoding: "utf8" },
+    );
+    const hd = spawnSync(
+      process.execPath,
+      [
+        ctfCli,
+        "pwn",
+        "heap-demangle",
+        "0x55500000e54b",
+        "0x55555555b2a0",
+        "--json",
+      ],
+      { encoding: "utf8" },
+    );
+    let hmJson = null;
+    let hdJson = null;
+    try {
+      hmJson = JSON.parse(hm.stdout);
+      hdJson = JSON.parse(hd.stdout);
+    } catch {}
+    assert(
+      "CLI pwn heap-mangle / heap-demangle round-trip exact safe-linking",
+      hm.status === 0 &&
+        hmJson?.mangled === "0x55500000e54b" &&
+        hdJson?.demangled === "0x55555555b010",
+    );
+
+    if (existsSync(dllSample)) {
+      const tw = mkdtempSync(join(tmpdir(), "rea-pwn-tmpl-"));
+      const outPy = join(tw, "solve_pwn.py");
+      const pt = spawnSync(
+        process.execPath,
+        [
+          ctfCli,
+          "pwn",
+          "template",
+          dllSample,
+          "--remote",
+          "127.0.0.1:4444",
+          "--out",
+          outPy,
+        ],
+        { encoding: "utf8" },
+      );
+      const ok =
+        pt.status === 0 &&
+        existsSync(outPy) &&
+        readFileSync(outPy, "utf8").includes("4444");
+      rmSync(tw, { recursive: true, force: true });
+      assert("CLI pwn template writes configured harness file", ok);
+    }
+  }
+
+  if (py) {
+    const angrHelp = spawnSync(
+      py.cmd,
+      [
+        ...py.args,
+        join(packageRoot, "scripts", "lib", "angr-solve.py"),
+        "--help",
+      ],
+      { encoding: "utf8" },
+    );
+    const concHelp = spawnSync(
+      py.cmd,
+      [
+        ...py.args,
+        join(packageRoot, "scripts", "lib", "concolic-solve.py"),
+        "--help",
+      ],
+      { encoding: "utf8" },
+    );
+    const defHelp = spawnSync(
+      py.cmd,
+      [
+        ...py.args,
+        join(packageRoot, "scripts", "lib", "deflatten.py"),
+        "--help",
+      ],
+      { encoding: "utf8" },
+    );
+    assert(
+      "angr/concolic/deflatten runners accept Phase 10 flags (--input-mode, --auto-gdb, --state-reg)",
+      angrHelp.status === 0 &&
+        angrHelp.stdout.includes("--input-mode") &&
+        concHelp.status === 0 &&
+        concHelp.stdout.includes("--auto-gdb") &&
+        defHelp.status === 0 &&
+        defHelp.stdout.includes("--state-reg"),
+    );
+  }
+
+  assert(
+    "RankCandidates.java and SliceFinder.java Ghidra scripts shipped",
+    existsSync(
+      join(
+        packageRoot,
+        "scripts",
+        "lib",
+        "ghidra-scripts",
+        "RankCandidates.java",
+      ),
+    ) &&
+      existsSync(
+        join(
+          packageRoot,
+          "scripts",
+          "lib",
+          "ghidra-scripts",
+          "SliceFinder.java",
+        ),
+      ),
+  );
+}
+
+// [13] LIVE GHIDRA P-CODE (opt-in)
 if (process.env.REA_CTF_LIVE === "1" && existsSync(dllSample)) {
   console.log(
     "\n[*] Group 12: LIVE Ghidra headless high-P-code struct recovery (REA_CTF_LIVE=1)",

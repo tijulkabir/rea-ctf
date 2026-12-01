@@ -2,15 +2,15 @@
 set -e
 
 echo "============================================================"
-echo "   REA // TWO-MODE REVERSE ENGINEERING BOOTSTRAP (UNIX)"
+echo "   REA // TWO-MODE REVERSE ENGINEERING BOOTSTRAP (UNIX/KALI)"
 echo "============================================================"
 
 # 1. Check Node
-echo "[1/5] Checking Node.js..."
+echo "[1/6] Checking Node.js..."
 node -v
 
 # 2. Check Java
-echo "[2/5] Checking Java JDK..."
+echo "[2/6] Checking Java JDK..."
 if ! command -v java >/dev/null 2>&1; then
     echo "[!] Java not found in PATH. Ghidra requires JDK 21+."
 else
@@ -18,7 +18,7 @@ else
 fi
 
 # 3. Locate or Download Ghidra
-echo "[3/5] Locating Ghidra..."
+echo "[3/6] Locating Ghidra..."
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FOUND_GHIDRA=""
 for CAND in "$GHIDRA_INSTALL_DIR" "$SCRIPT_DIR/../ghidra" "$SCRIPT_DIR/ghidra" "/usr/share/ghidra" "/usr/lib/ghidra" "/opt/ghidra" "/usr/local/ghidra" "$HOME/ghidra"; do
@@ -52,7 +52,7 @@ if [ -z "$FOUND_GHIDRA" ]; then
 fi
 
 # 4. Engine Detection (IDA / Binary Ninja)
-echo "[4/5] Inspecting engines..."
+echo "[4/6] Inspecting engines..."
 mkdir -p "$SCRIPT_DIR/config"
 if [ ! -f "$SCRIPT_DIR/config/ida-mcp.json" ]; then
     cat << 'EOF' > "$SCRIPT_DIR/config/ida-mcp.json"
@@ -64,11 +64,44 @@ if [ ! -f "$SCRIPT_DIR/config/ida-mcp.json" ]; then
 EOF
 fi
 
-# 5. Build REA runtime
-echo "[5/5] Building REA runtime..."
+# 5. Prepare PEP-668-safe CTF Python .venv
+echo "[5/6] Preparing Python CTF virtualenv (.venv)..."
+VENV_DIR="$SCRIPT_DIR/.venv"
+if command -v python3 >/dev/null 2>&1; then
+    if [ ! -x "$VENV_DIR/bin/python3" ]; then
+        if python3 -m venv "$VENV_DIR" 2>/dev/null; then
+            echo "[+] Created virtualenv at $VENV_DIR"
+        else
+            echo "[!] Could not create .venv (on Kali run: sudo apt install python3-venv python3-full)"
+        fi
+    fi
+    if [ -x "$VENV_DIR/bin/pip" ]; then
+        if [ "${SKIP_PY_INSTALL:-0}" != "1" ]; then
+            "$VENV_DIR/bin/pip" install --upgrade pip >/dev/null 2>&1 || true
+            "$VENV_DIR/bin/pip" install angr z3-solver pwntools yara-python capstone unicorn ropgadget pefile
+        else
+            echo "[*] SKIP_PY_INSTALL=1 set; skipping pip package installation."
+        fi
+    fi
+else
+    echo "[!] python3 not found; skipping .venv creation."
+fi
+
+# Check recommended Kali/Linux system utilities
+echo "[*] Checking Kali/Linux CTF utilities..."
+for TOOL in gdb patchelf pwninit one_gadget seccomp-tools upx ltrace strace dot jadx qemu-x86_64; do
+    if command -v "$TOOL" >/dev/null 2>&1; then
+        echo "  [+] $TOOL: $(command -v "$TOOL")"
+    else
+        echo "  [!] $TOOL missing (optional/recommended for full Pwn & Rev)"
+    fi
+done
+
+# 6. Build REA runtime
+echo "[6/6] Building REA runtime..."
 npm ci
 npm run build:cached
-npm run ctf doctor
+npm run ctf -- doctor
 
 echo ""
 echo "[+] REA Bootstrap Complete!"
