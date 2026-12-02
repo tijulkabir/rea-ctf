@@ -500,15 +500,16 @@ function finalizeMerge(opts) {
 }
 
 function runVerificationSuite() {
-  const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
+  const isWin = process.platform === "win32";
+  const npmCmd = isWin ? process.env.ComSpec || "cmd.exe" : "npm";
   for (const args of [
     ["run", "build:cached"],
     ["run", "test:ctf"],
   ]) {
-    execFileSync(npmBin, args, {
+    const npmArgs = isWin ? ["/d", "/s", "/c", "npm.cmd", ...args] : args;
+    execFileSync(npmCmd, npmArgs, {
       cwd: packageRoot,
       stdio: "inherit",
-      shell: process.platform === "win32",
     });
   }
   execFileSync(process.execPath, ["scripts/rea.mjs", "--version"], {
