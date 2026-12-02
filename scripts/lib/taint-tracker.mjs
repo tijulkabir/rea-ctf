@@ -34,7 +34,16 @@ function decompile(packageRoot, binary, fn) {
   const rea = join(packageRoot, "scripts", "rea.mjs");
   const r = spawnSync(
     process.execPath,
-    [rea, "decompile", binary, fn, "--filter-output", "normalized_result"],
+    [
+      rea,
+      "decompile",
+      binary,
+      fn,
+      "--detail",
+      "complete",
+      "--filter-output",
+      "normalized_result",
+    ],
     { encoding: "utf8", env: process.env, maxBuffer: 32 * 1024 * 1024 },
   );
   return r.stdout || "";

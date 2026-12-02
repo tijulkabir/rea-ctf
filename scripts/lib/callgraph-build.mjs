@@ -30,7 +30,16 @@ export function buildCallGraph(
 
     const proc = spawnSync(
       process.execPath,
-      [reaScript, "function", binaryPath, name, "--format", "json"],
+      [
+        reaScript,
+        "function",
+        binaryPath,
+        name,
+        "--detail",
+        "complete",
+        "--format",
+        "json",
+      ],
       { encoding: "utf8", env: process.env, maxBuffer: 32 * 1024 * 1024 },
     );
 

@@ -206,6 +206,8 @@ export function runAutoSolve(targetPath, packageRoot) {
       "decompile",
       targetPath,
       candidateFunc,
+      "--detail",
+      "complete",
       "--filter-output",
       "normalized_result",
     ],

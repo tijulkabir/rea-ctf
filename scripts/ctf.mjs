@@ -50,59 +50,10 @@ import { parseSections, detectBinaryFormat } from "./lib/binary-sections.mjs";
 import { runHookCommand } from "./lib/hook-runner.mjs";
 import { runUnpackCommand } from "./lib/unpacker.mjs";
 import { dispatchPwnSubcommand } from "./lib/pwn-workflow.mjs";
+import { configureCtfEnvironment } from "./lib/ctf-env.mjs";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-
-// Auto-discover Ghidra
-if (!process.env.GHIDRA_INSTALL_DIR) {
-  const candidateDirs = [
-    process.env.GHIDRA_INSTALL_DIR,
-    resolve(packageRoot, "..", "ghidra"),
-    resolve(packageRoot, "ghidra"),
-    resolve(process.cwd(), "..", "ghidra"),
-    resolve(process.cwd(), "ghidra"),
-    "/usr/share/ghidra",
-    "/usr/lib/ghidra",
-    "/opt/ghidra",
-    "/usr/local/ghidra",
-    "C:\\tools\\ghidra",
-  ].filter(Boolean);
-  for (const dir of candidateDirs) {
-    if (
-      existsSync(dir) &&
-      existsSync(join(dir, "Ghidra", "application.properties"))
-    ) {
-      process.env.GHIDRA_INSTALL_DIR = dir;
-      break;
-    }
-  }
-}
-
-// Auto-discover JADX MCP jar
-if (!process.env.REA_JADX_MCP_JAR) {
-  const candidateJars = [
-    resolve(packageRoot, "..", "jadx", "jadx-headless-mcp-0.7.1-all.jar"),
-    resolve(packageRoot, "jadx", "jadx-headless-mcp-0.7.1-all.jar"),
-  ];
-  for (const jar of candidateJars) {
-    if (existsSync(jar)) {
-      process.env.REA_JADX_MCP_JAR = jar;
-      break;
-    }
-  }
-}
-
-// Auto-discover IDA MCP config
-if (!process.env.REA_IDA_MCP_CONFIG) {
-  const idaCandidate = resolve(packageRoot, "config", "ida-mcp.json");
-  if (existsSync(idaCandidate)) {
-    process.env.REA_IDA_MCP_CONFIG = idaCandidate;
-  }
-}
-
-if (!process.env.REA_ANALYSIS_PROVIDER) {
-  process.env.REA_ANALYSIS_PROVIDER = "ghidra";
-}
+configureCtfEnvironment(packageRoot, { forceGhidraProvider: true });
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -242,6 +193,25 @@ function runReaCommandSync(cmdArgs) {
   });
 }
 
+/** Run `rea decompile` synchronously with complete inline Evidence. */
+function decompileSync(targetPath, funcOrAddr) {
+  const reaScript = join(packageRoot, "scripts", "rea.mjs");
+  return spawnSync(
+    process.execPath,
+    [
+      reaScript,
+      "decompile",
+      targetPath,
+      funcOrAddr,
+      "--detail",
+      "complete",
+      "--filter-output",
+      "normalized_result",
+    ],
+    { encoding: "utf8", env: process.env, maxBuffer: 32 * 1024 * 1024 },
+  );
+}
+
 function generateSolveTemplate(
   binaryPath,
   targetFunc,
@@ -263,22 +233,7 @@ function generateSolveTemplate(
     console.log(
       `[*] Decompiling '${targetFunc}' in ${targetBase} to extract constraints...`,
     );
-    const reaScript = join(packageRoot, "scripts", "rea.mjs");
-    const proc = spawnSync(
-      process.execPath,
-      [
-        reaScript,
-        "decompile",
-        targetAbs,
-        targetFunc,
-        "--filter-output",
-        "normalized_result",
-      ],
-      {
-        encoding: "utf8",
-        env: process.env,
-      },
-    );
+    const proc = decompileSync(targetAbs, targetFunc);
     if (proc.stdout) {
       extraction = extractConstraints(proc.stdout);
       console.log(
@@ -332,6 +287,8 @@ switch (command) {
       "decompile",
       target,
       addr,
+      "--detail",
+      "complete",
       "--filter-output",
       "normalized_result",
     ]);
@@ -382,6 +339,8 @@ switch (command) {
       "xrefs",
       target,
       addr,
+      "--detail",
+      "complete",
       "--filter-output",
       "normalized_result",
     ]);
@@ -464,30 +423,8 @@ switch (command) {
 
     if (funcOrAddr) {
       console.log(`\n[*] Decompiling and diffing function '${funcOrAddr}'...`);
-      const decompA = spawnSync(
-        process.execPath,
-        [
-          reaScript,
-          "decompile",
-          targetA,
-          funcOrAddr,
-          "--filter-output",
-          "normalized_result",
-        ],
-        { encoding: "utf8", env: process.env },
-      );
-      const decompB = spawnSync(
-        process.execPath,
-        [
-          reaScript,
-          "decompile",
-          targetB,
-          funcOrAddr,
-          "--filter-output",
-          "normalized_result",
-        ],
-        { encoding: "utf8", env: process.env },
-      );
+      const decompA = decompileSync(targetA, funcOrAddr);
+      const decompB = decompileSync(targetB, funcOrAddr);
 
       const linesA = (decompA.stdout || "").split(/\r?\n/);
       const linesB = (decompB.stdout || "").split(/\r?\n/);
@@ -1159,19 +1096,7 @@ switch (command) {
         });
         break;
       }
-      const reaScript = join(packageRoot, "scripts", "rea.mjs");
-      const dec = spawnSync(
-        process.execPath,
-        [
-          reaScript,
-          "decompile",
-          target,
-          func,
-          "--filter-output",
-          "normalized_result",
-        ],
-        { encoding: "utf8", env: process.env, maxBuffer: 32 * 1024 * 1024 },
-      );
+      const dec = decompileSync(target, func);
       if (dec.status !== 0 || !dec.stdout || dec.stdout.trim().length < 10) {
         console.error(
           `[-] Decompilation of '${func}' failed (exit ${dec.status}). Retry with --pcode or an 0x address.`,
