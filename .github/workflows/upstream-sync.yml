@@ -105,11 +105,13 @@ jobs:
           fi
 
       - name: Write workflow summary
-        if: always() && hashFiles('/tmp/upstream-sync-summary.json') != ''
+        if: always()
         run: |
           node -e '
             const fs = require("node:fs");
-            const s = JSON.parse(fs.readFileSync("/tmp/upstream-sync-summary.json", "utf8"));
+            const summaryPath = "/tmp/upstream-sync-summary.json";
+            if (!fs.existsSync(summaryPath)) process.exit(0);
+            const s = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
             const lines = [
               "### Upstream REA Sync",
               `- **Status:** \`${s.status}\``,
