@@ -28,7 +28,6 @@ import {
 import {
   commitBrowserScenarioNormalization,
   digestNormalizedScenarioValue,
-  normalizeScenarioValue,
 } from "./browserScenarioNormalization.js";
 
 const scenarioEventsValueSchema = z.strictObject({
@@ -313,6 +312,14 @@ const compareStepArtifacts = (
     afterStep: input.afterStep,
     rules: input.rules,
   };
+  const capturedPair = <Kind extends keyof BrowserScenarioStep["artifacts"]>(
+    artifact: Kind,
+  ) => ({
+    ...common,
+    artifact,
+    before: input.beforeStep.artifacts[artifact],
+    after: input.afterStep.artifacts[artifact],
+  });
   return [
     compareCapturedValues({
       ...common,
@@ -321,43 +328,21 @@ const compareStepArtifacts = (
       after: captured(actionState(input.afterStep)),
     }),
     compareCapturedValues({
-      ...common,
-      artifact: "screenshot",
-      before: input.beforeStep.artifacts.screenshot,
-      after: input.afterStep.artifacts.screenshot,
+      ...capturedPair("screenshot"),
       project: screenshotProjection,
     }),
     compareCapturedValues({
-      ...common,
-      artifact: "dom",
-      before: input.beforeStep.artifacts.dom,
-      after: input.afterStep.artifacts.dom,
+      ...capturedPair("dom"),
       project: ({ text }) => text,
     }),
     compareCapturedValues({
-      ...common,
-      artifact: "accessibility",
-      before: input.beforeStep.artifacts.accessibility,
-      after: input.afterStep.artifacts.accessibility,
+      ...capturedPair("accessibility"),
       project: ({ text }) => text,
     }),
+    compareCapturedValues(capturedPair("url")),
+    compareCapturedValues(capturedPair("history")),
     compareCapturedValues({
-      ...common,
-      artifact: "url",
-      before: input.beforeStep.artifacts.url,
-      after: input.afterStep.artifacts.url,
-    }),
-    compareCapturedValues({
-      ...common,
-      artifact: "history",
-      before: input.beforeStep.artifacts.history,
-      after: input.afterStep.artifacts.history,
-    }),
-    compareCapturedValues({
-      ...common,
-      artifact: "storage",
-      before: input.beforeStep.artifacts.storage,
-      after: input.afterStep.artifacts.storage,
+      ...capturedPair("storage"),
       project: storageProjection,
       incomparableReason: storageFingerprintCoverageReason(
         input.beforeStep.artifacts.storage,
@@ -426,20 +411,12 @@ const compareScenarioEvents = (
     afterState === "captured" &&
     beforeValue !== undefined &&
     afterValue !== undefined;
-  const ordinaryBeforeDigest =
-    beforeValue === undefined
+  const ordinaryEventsDigest = (value: typeof beforeValue) =>
+    value === undefined
       ? null
-      : digestCanonicalValue(
-          normalizeScenarioValue(beforeValue.events, "events", input.rules),
-          "Browser scenario",
-        );
-  const ordinaryAfterDigest =
-    afterValue === undefined
-      ? null
-      : digestCanonicalValue(
-          normalizeScenarioValue(afterValue.events, "events", input.rules),
-          "Browser scenario",
-        );
+      : digestNormalizedScenarioValue(value.events, "events", input.rules);
+  const ordinaryBeforeDigest = ordinaryEventsDigest(beforeValue);
+  const ordinaryAfterDigest = ordinaryEventsDigest(afterValue);
   const beforeSha256 =
     beforeState === "captured" && beforeValue !== undefined
       ? digestScenarioEvents(beforeValue, ordinaryBeforeDigest)

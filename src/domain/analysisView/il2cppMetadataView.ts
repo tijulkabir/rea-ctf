@@ -281,7 +281,26 @@ type CollectionRows = Omit<Report, "binary"> & {
   code_gen_modules: BinaryLink["code_gen_modules"];
   generic_method_issues: NonNullable<BinaryLink["generic_methods"]>["issues"];
 };
-type Row = NonNullable<CollectionRows[Request["collection"]]>[number];
+type Rows = CollectionRows[Request["collection"]];
+type Row = NonNullable<Rows>[number];
+
+const rowsFor = (
+  report: Report,
+  collection: Request["collection"],
+): Rows | null | undefined => {
+  const binary = report.binary;
+  if (collection === "code_gen_modules") return binary?.code_gen_modules;
+  if (collection === "generic_method_issues") {
+    const generic = binary?.generic_methods;
+    return generic === null ? null : generic?.issues;
+  }
+  if (
+    binary == null &&
+    il2cppMetadataBinaryCollections.some((name) => name === collection)
+  )
+    return undefined;
+  return report[collection];
+};
 interface CheckedReport {
   readonly report: Report;
   readonly counts: z.infer<typeof countsSchema>;
@@ -371,33 +390,26 @@ const selectFields = (
 
 /** Compile caller selections once; large batches do not multiply per-row work. */
 const selection = (view: Request, report: Report) => {
-  const names =
-    !("names" in view) || view.names === undefined
-      ? undefined
-      : new Set(view.names);
-  const owners =
-    !("declaring_types" in view) || view.declaring_types === undefined
-      ? undefined
-      : new Set(view.declaring_types);
-  const addresses =
-    (view.collection === "method_addresses" ||
-      view.collection === "generic_method_instances") &&
-    view.addresses !== undefined
-      ? new Set(view.addresses.map((value) => BigInt(value).toString(16)))
-      : undefined;
-  const states =
-    (view.collection === "method_addresses" ||
-      view.collection === "generic_method_instances") &&
-    view.states !== undefined
-      ? new Set<string>(view.states)
-      : undefined;
-  const methods =
-    (view.collection === "parameters" ||
+  const names = filterSet("names" in view ? view.names : undefined);
+  const owners = filterSet(
+    "declaring_types" in view ? view.declaring_types : undefined,
+  );
+  const hasAddressFilters =
+    view.collection === "method_addresses" ||
+    view.collection === "generic_method_instances";
+  const addresses = filterSet(
+    hasAddressFilters
+      ? view.addresses?.map((value) => BigInt(value).toString(16))
+      : undefined,
+  );
+  const states = filterSet<string>(hasAddressFilters ? view.states : undefined);
+  const methods = filterSet(
+    view.collection === "parameters" ||
       view.collection === "parameter_types" ||
-      view.collection === "generic_method_instances") &&
-    view.method_indices !== undefined
-      ? new Set(view.method_indices)
-      : undefined;
+      view.collection === "generic_method_instances"
+      ? view.method_indices
+      : undefined,
+  );
   // A parameter type row is owned by the method of the parameter at its
   // index; parameter and generic instance rows name their method.
   const parameterOwner = (row: Row, index: number) =>
@@ -406,10 +418,9 @@ const selection = (view: Request, report: Report) => {
       : view.collection === "parameter_types"
         ? report.parameters?.[index]?.method
         : undefined;
-  const namespaces =
-    view.collection !== "types" || view.namespaces === undefined
-      ? undefined
-      : new Set(view.namespaces);
+  const namespaces = filterSet(
+    view.collection === "types" ? view.namespaces : undefined,
+  );
   const imageIndices =
     view.collection === "types" ? view.image_indices : undefined;
   const ranges: { start: number; end: number }[] = [];
@@ -434,14 +445,12 @@ const selection = (view: Request, report: Report) => {
       else ranges.push(range);
     }
   }
-  const issueRows =
-    view.collection === "generic_method_issues" && view.rows !== undefined
-      ? new Set(view.rows)
-      : undefined;
-  const moduleImages =
-    view.collection === "code_gen_modules" && view.image_indices !== undefined
-      ? new Set(view.image_indices)
-      : undefined;
+  const issueRows = filterSet(
+    view.collection === "generic_method_issues" ? view.rows : undefined,
+  );
+  const moduleImages = filterSet(
+    view.collection === "code_gen_modules" ? view.image_indices : undefined,
+  );
   if (
     [
       moduleImages,
@@ -529,44 +538,6 @@ export const projectIl2cppMetadataView = (
     return invalidAnalysisViewSubject(
       "IL2CPP metadata artifact identity does not match its parent subject.",
     );
-  const {
-    sections,
-    images,
-    types,
-    methods,
-    fields,
-    properties,
-    events,
-    parameters,
-    string_literals,
-    method_addresses,
-    return_types,
-    field_types,
-    parameter_types,
-    generic_method_instances,
-    ...identity
-  } = report;
-  const allRows = {
-    code_gen_modules: report.binary?.code_gen_modules,
-    generic_method_issues:
-      report.binary?.generic_methods === null
-        ? null
-        : report.binary?.generic_methods?.issues,
-    sections,
-    images,
-    types,
-    methods,
-    fields,
-    properties,
-    events,
-    parameters,
-    string_literals,
-    method_addresses,
-    return_types,
-    field_types,
-    parameter_types,
-    generic_method_instances,
-  };
   const shared = {
     ...viewParentIdentity(parent, "inspect_il2cpp_metadata"),
     artifact: { path: report.artifact.path, sha256: report.artifact.sha256 },
@@ -613,6 +584,23 @@ export const projectIl2cppMetadataView = (
     ],
   };
   if (view.kind === "summary") {
+    const {
+      sections: _sections,
+      images: _images,
+      types: _types,
+      methods: _methods,
+      fields: _fields,
+      properties: _properties,
+      events: _events,
+      parameters: _parameters,
+      string_literals: _stringLiterals,
+      method_addresses: _methodAddresses,
+      return_types: _returnTypes,
+      field_types: _fieldTypes,
+      parameter_types: _parameterTypes,
+      generic_method_instances: _genericMethods,
+      ...identity
+    } = report;
     const binary =
       report.binary == null
         ? report.binary
@@ -640,15 +628,7 @@ export const projectIl2cppMetadataView = (
       coverage: completeWithinViewCoverage(1),
     });
   }
-  const nativeUnavailable =
-    report.binary == null &&
-    [
-      "method_addresses",
-      "return_types",
-      "field_types",
-      "parameter_types",
-    ].includes(view.collection);
-  const rows = nativeUnavailable ? undefined : allRows[view.collection];
+  const rows = rowsFor(report, view.collection);
   if (rows === null)
     return invalidAnalysisView(
       "Generic method instances were not requested for this Evidence, so they are unknown; inspect again with generic_instances and binary_path.",

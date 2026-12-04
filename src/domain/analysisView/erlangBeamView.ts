@@ -13,7 +13,7 @@ import { createAnalysisViewResultReader } from "./analysisViewParent.js";
 import {
   boundedViewLimitations,
   completeWithinViewCoverage,
-  pageViewCoverage,
+  selectedViewPage,
   unavailableViewCoverage,
 } from "./analysisViewCoverage.js";
 import { filterSet, selectViewRows } from "./selectViewRows.js";
@@ -106,10 +106,9 @@ type BeamView = z.infer<typeof erlangBeamViewRequestSchema>;
 const selectRows = (source: readonly Row[], view: BeamView) => {
   const names = filterSet(view.names);
   const indices = filterSet(view.indices);
-  const modules =
-    view.collection === "imports" && view.modules !== undefined
-      ? new Set(view.modules)
-      : undefined;
+  const modules = filterSet(
+    view.collection === "imports" ? view.modules : undefined,
+  );
   const fields = filterSet<string>(view.fields);
   const project = (row: Row, source_index: number) => ({
     ...Object.fromEntries(
@@ -185,26 +184,16 @@ export const projectErlangBeamView = (
       coverage: completeWithinViewCoverage(chunks.length),
     });
   const rows = parsed.value[view.collection];
-  if (rows === null)
-    return ok({
-      ...shared,
-      kind: "beam" as const,
-      view,
-      beam: summary,
-      page: { collection: view.collection, items: [] },
-      coverage: unavailableViewCoverage(),
-    });
-  const selected = selectRows(rows, view);
+  const { items, coverage } =
+    rows === null
+      ? { items: [], coverage: unavailableViewCoverage() }
+      : selectedViewPage(view.offset, selectRows(rows, view));
   return ok({
     ...shared,
     kind: "beam" as const,
     view,
     beam: summary,
-    page: { collection: view.collection, items: selected.rows },
-    coverage: pageViewCoverage(
-      view.offset,
-      selected.rows.length,
-      selected.total,
-    ),
+    page: { collection: view.collection, items },
+    coverage,
   });
 };
