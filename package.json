@@ -478,7 +478,7 @@
     "vitest": "5.1.2"
   },
   "optionalDependencies": {
-    "frida": "17.23.2"
+    "frida": "17.28.0"
   },
   "allowScripts": {
     "frida@17.23.2": true
