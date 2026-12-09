@@ -1,4 +1,4 @@
-import { completeSummaryView } from "./analysisViewBase.js";
+import { completeSummaryView, selectedReportView } from "./analysisViewBase.js";
 import { viewParentIdentity } from "./viewParentIdentity.js";
 import { z } from "zod";
 import {
@@ -10,7 +10,7 @@ import {
   nativeMatchStateSchema,
   type NativeFunctionMatching,
 } from "../native/functionMatching.js";
-import { isImmutableJsonSnapshot } from "../immutableJson.js";
+import { cachedImmutableJsonIndex } from "../immutableJson.js";
 import { createAnalysisViewResultReader } from "./analysisViewParent.js";
 import { filterSet, selectViewRows } from "./selectViewRows.js";
 import {
@@ -23,7 +23,6 @@ import { VIEW_PROJECTION_BYTES } from "./analysisViewPageBudget.js";
 import {
   boundedViewLimitations,
   pageViewCoverage,
-  selectedViewPage,
 } from "./analysisViewCoverage.js";
 import { err, ok, type Result } from "../result.js";
 import type { AnalysisError } from "../analysisErrorBase.js";
@@ -114,7 +113,9 @@ interface Checked {
   functions?: readonly FunctionRow[];
   recent?: { readonly key: string; readonly rows: readonly number[] };
 }
-const checked = new WeakMap<object, Checked>();
+const cachedCheckedReport = cachedImmutableJsonIndex(
+  (report: NativeFunctionMatching): Checked => ({ report }),
+);
 const readReport = createAnalysisViewResultReader(nativeFunctionMatchingSchema);
 
 type Request = z.output<typeof nativeFunctionMatchingViewRequestSchema>;
@@ -125,11 +126,7 @@ const checkedReport = (
   const parsed = readReport(parent);
   if (!parsed.ok) return parsed;
   const report = parsed.value;
-  const cached = checked.get(report);
-  if (cached !== undefined) return ok(cached);
-  const entry: Checked = { report };
-  if (isImmutableJsonSnapshot(report)) checked.set(report, entry);
-  return ok(entry);
+  return ok(cachedCheckedReport(report) ?? { report });
 };
 const functionRows = (entry: Checked): readonly FunctionRow[] => {
   if (entry.functions !== undefined) return entry.functions;
@@ -412,11 +409,5 @@ export const projectNativeFunctionMatchingView = (
     view,
     isUnfilteredMatchRequest(view) ? undefined : filterRows(entry, view),
   );
-  return ok({
-    kind: "function-matches" as const,
-    view,
-    ...shared,
-    ...context,
-    ...selectedViewPage(view.offset, selected),
-  });
+  return selectedReportView(shared, view, context, selected);
 };
